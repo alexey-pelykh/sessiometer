@@ -991,7 +991,7 @@ pub(crate) enum Error {
     /// the operator could not interact with. Secret-free — a precondition failure,
     /// never a credential.
     #[error(
-        "cannot capture an interactive login: stdout is not a terminal — run `capture-login` \
+        "cannot capture an interactive login: stdout is not a terminal — run `sessiometer login` \
          from an interactive terminal (it drives `claude /login` on your own TTY)"
     )]
     LoginRequiresTty,

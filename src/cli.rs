@@ -13167,6 +13167,141 @@ spare  22222222-2222\n\
         parse(args.iter().map(|s| std::ffi::OsString::from(*s)))
     }
 
+    /// The defect, if any, in the remedy that `message` names for a login that needs a
+    /// terminal (issue #1661). `None` only when the message names exactly one remedy span
+    /// besides `claude …`, that span starts with `sessiometer `, and the rest parses as
+    /// `Command::Login`; `Some(reason)` otherwise. It reads the verb out of `message`
+    /// itself, never from a hard-coded argv, so an unprefixed made-up verb is caught as
+    /// surely as a prefixed one. The steps run in this order:
+    ///
+    /// 1. Collect every backticked span.
+    /// 2. Drop each span whose first word is `claude`: that names Claude Code's own binary
+    ///    (`claude /login`), not this CLI.
+    /// 3. Require exactly one span left, so a reworded message cannot pass with no remedy
+    ///    span to check.
+    /// 4. Strip one optional leading `sessiometer `, parse the rest through [`parse_argv`],
+    ///    and require `Command::Login { .. }`. This runs before step 5, so on an unknown verb
+    ///    the reported defect is the parse failure.
+    /// 5. Require the span to start with `sessiometer `.
+    fn login_tty_remedy_defect(message: &str) -> Option<String> {
+        // Odd-indexed pieces between backticks are spans; a trailing piece after an
+        // unpaired backtick is not, so it is never counted.
+        let pieces: Vec<&str> = message.split('`').collect();
+        let spans: Vec<&str> = pieces
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| index % 2 == 1 && index + 1 < pieces.len())
+            .map(|(_, piece)| *piece)
+            .collect();
+        let remedies: Vec<&str> = spans
+            .into_iter()
+            .filter(|span| span.split_whitespace().next() != Some("claude"))
+            .collect();
+        let [remedy] = remedies.as_slice() else {
+            return Some(format!(
+                "expected exactly one remedy span besides `claude …`, found {remedies:?}"
+            ));
+        };
+        let words: Vec<&str> = remedy
+            .strip_prefix("sessiometer ")
+            .unwrap_or(remedy)
+            .split_whitespace()
+            .collect();
+        match parse_argv(&words) {
+            Ok(Command::Login { .. }) => {}
+            Ok(other) => {
+                return Some(format!(
+                    "remedy span `{remedy}` parses to {other:?}, not Command::Login"
+                ));
+            }
+            Err(err) => {
+                return Some(format!("remedy span `{remedy}` does not parse: {err:?}"));
+            }
+        }
+        if !remedy.starts_with("sessiometer ") {
+            return Some(format!(
+                "remedy span `{remedy}` lacks the `sessiometer ` prefix"
+            ));
+        }
+        None
+    }
+
+    /// Issue #1661: the message an operator reads when `login` meets a non-terminal stdout
+    /// names `sessiometer login`: a verb this parser accepts as `login`, written with the
+    /// `sessiometer ` prefix.
+    #[test]
+    fn login_tty_error_names_a_remedy_the_parser_accepts_as_login() {
+        let message = Error::LoginRequiresTty.to_string();
+        if let Some(defect) = login_tty_remedy_defect(&message) {
+            panic!(
+                "`Error::LoginRequiresTty` fails the remedy check (issue #1661): {defect}\n\
+                 message: {message}"
+            );
+        }
+    }
+
+    /// Issue #1661: the check above BITES, shown on the real shipped message poisoned one
+    /// remedy at a time, the standard
+    /// `the_error_guard_bites_on_every_editorial_group_injected_into_real_shipped_prose` in
+    /// `src/error.rs` set. A check over a message that is already clean passes the same way
+    /// over a check that inspects nothing.
+    #[test]
+    fn login_tty_remedy_check_bites_on_the_real_shipped_message_poisoned() {
+        let shipped = Error::LoginRequiresTty.to_string();
+        assert_eq!(
+            login_tty_remedy_defect(&shipped),
+            None,
+            "GREEN before: the unpoisoned shipped message is clean\nmessage: {shipped}"
+        );
+        let remedy = "`sessiometer login`";
+        assert!(
+            shipped.contains(remedy),
+            "the shipped message names {remedy}\nmessage: {shipped}"
+        );
+
+        // (replacement, the words the reported defect must carry, what the case proves)
+        for (replacement, caught, proves) in [
+            (
+                "`frobnicate`",
+                "UnknownCommand(\"frobnicate\")",
+                "an unprefixed token that is not a verb fails the parse, which a check keyed \
+                 on `sessiometer <verb>` would miss",
+            ),
+            (
+                "`sessiometer frobnicate`",
+                "UnknownCommand(\"frobnicate\")",
+                "a prefixed unknown verb fails the parse",
+            ),
+            (
+                "`sessiometer capture`",
+                "not Command::Login",
+                "a real verb that does not drive `claude /login` fails the Login requirement",
+            ),
+            (
+                "`login`",
+                "lacks the `sessiometer ` prefix",
+                "a real verb without the prefix fails the prefix check",
+            ),
+            (
+                "sessiometer login",
+                "expected exactly one remedy span",
+                "a message left with no remedy span fails the count check",
+            ),
+        ] {
+            let poisoned = shipped.replacen(remedy, replacement, 1);
+            assert_ne!(
+                poisoned, shipped,
+                "the replacement {replacement} must change the shipped message"
+            );
+            let defect = login_tty_remedy_defect(&poisoned);
+            assert!(
+                defect.as_deref().is_some_and(|d| d.contains(caught)),
+                "RED expected on {replacement} ({proves}): the defect must carry {caught:?}, \
+                 got {defect:?}\nmessage: {poisoned}"
+            );
+        }
+    }
+
     #[test]
     fn no_args_and_top_level_help_flags_map_to_the_root_overview() {
         // No args, `-h`, and `--help` at the top level all print the root usage (exit 0),
