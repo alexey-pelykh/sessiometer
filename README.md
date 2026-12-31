@@ -717,7 +717,7 @@ them apart.
 
 `--force` overrides those **policy** checks (and warns when you force onto an
 exhausted or quarantined account), but it never bypasses **safety**: if the login
-keychain is locked the switch still aborts at once, writing nothing.
+keychain is locked the switch still aborts, leaving the active credential untouched.
 
 `--force` also **recovers** the session when the active credential itself is **gone
 or rotated** — for example a forced Claude logout that scrubbed or replaced the
@@ -852,8 +852,10 @@ not the `PATH` of the shell you run it from, which is ignored (or `$CLAUDE_BIN` 
 tune its timeout in the [`[login]`](#login) block. On success it
 prints one redacted line — `Onboarded` (new) or `Revived` (existing); an unfinished
 login prints `login cancelled, nothing captured` and still exits `0`. Unlike the
-daemon, a **locked keychain aborts the login at once** (one-shot, no back-off,
-nothing written), exiting **`4`**.
+daemon, a **locked keychain aborts the login at once** (one-shot, no back-off),
+exiting **`4`**. A lock met while reading writes nothing; one met while writing can
+leave an earlier write of the same login in place, such as the stashed account
+written before the active credential.
 
 ## Keeping a parked credential fresh
 
@@ -1387,9 +1389,13 @@ regardless. `sessiometer` also co-writes the active account's `oauthAccount` blo
 into Claude Code's own `~/.claude.json` during a swap — that file belongs to Claude
 Code, not `sessiometer`.
 
-The security posture behind all of this — keychain-via-CLI, secrets off `argv`,
-in-memory zeroization, redacted diagnostics — is stated in
-[`SECURITY.md`](SECURITY.md).
+The security posture behind all of this — keychain-via-CLI, secrets off `argv` (with one
+documented exception for a keychain write whose line is not one well-formed
+`security -i` read,
+[ADR-0040](docs/adr/0040-keychain-write-past-security-i-line-limit-goes-on-argv.md)),
+in-memory zeroization of the buffers that hold a secret (not of every copy: the argv copies of
+that one exception, and the buffers a keychain read grows, are not wiped), redacted
+diagnostics — is stated in [`SECURITY.md`](SECURITY.md).
 
 ## Uninstalling / recovery
 

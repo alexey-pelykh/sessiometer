@@ -20,8 +20,10 @@
 //!      `<support>/refresh/<account-uuid>` (owner-checked, symlink-refused —
 //!      [`paths::create_isolated_dir`]) and derive its isolated keychain service by the
 //!      #100 function ([`crate::keychain::service_for_config_dir`]). Teardown arms here.
-//!   3. seed the isolated keychain item via the **apple-tool:** `security -i` path
-//!      ([`IsolatedKeychain::seed`]) with a **back-dated** `expiresAt` copy of
+//!   3. seed the isolated keychain item via the **apple-tool:** `/usr/bin/security` write
+//!      (`security -i` on stdin, or argv `-X <hex>` when its line is not one `-i` read:
+//!      past 4095 bytes, or holding an interior newline or NUL — ADR-0040;
+//!      [`IsolatedKeychain::seed`]) with a **back-dated** `expiresAt` copy of
 //!      the credential (so CC's 5-minute pre-expiry predicate is unconditionally true,
 //!      forcing a refresh — #101 AC-5) + a minimal isolated `.claude.json` (0600).
 //!   4. spawn `claude -p "<benign>"` with `CLAUDE_CONFIG_DIR=<dir>`, stdio nulled, no
@@ -43,7 +45,8 @@
 //!
 //!   - **apple-tool: on both writes** — the seed ([`IsolatedKeychain::seed`])
 //!     and the re-stash ([`AccountStash::write`]) both ride `/usr/bin/security`
-//!     (`security -i`, off-argv — #39), never the Security.framework SDK.
+//!     (`security -i` off argv — #39; argv `-X <hex>` for any write whose line is not one
+//!     `-i` read, either stash half included — ADR-0040), never the Security.framework SDK.
 //!   - **secrets zeroized + redaction-safe** — every blob the engine holds is a
 //!     [`crate::keychain::Credential`] / `Zeroizing` (wiped on drop); the only value it returns is a
 //!     non-secret [`RefreshReport`] (a classification + an integer delta + booleans),
@@ -169,11 +172,15 @@
 //!     refresh token, the old token is invalidated server-side; if step 7's
 //!     short-held-lock re-stash then fails transiently (a contended `swap.lock`, a
 //!     momentarily-locked keychain) the cycle returns `Err` and teardown (step 8) deletes
-//!     the only copy of the fresh token. The next cycle re-seeds the now-stale token and
-//!     classifies the account `Dead`. This is bounded and RECOVERABLE — the re-auth /
-//!     dead-credential recovery path (#13/#42) surfaces a dead account for an operator
-//!     re-login — so a caller treats a refresh `Err` as NON-fatal (log + let recovery
-//!     self-heal), never as corruption. **Resolved (spike #262) — the server rotates
+//!     the only copy of the fresh token. The same loss can follow a timeout: the refresh
+//!     tick bounds the whole cycle with one, and a step-7 write still running when it
+//!     fires is killed (both write runners set `kill_on_drop`, `crate::security_write`),
+//!     so the re-stash may not land. The dropped cycle then deletes the isolated item
+//!     through `IsolatedSession`'s `Drop`, not through step 8. The next cycle re-seeds the
+//!     now-stale token and classifies the account `Dead`. This is bounded and RECOVERABLE
+//!     — the re-auth / dead-credential recovery path (#13/#42) surfaces a dead account for
+//!     an operator re-login — so a caller treats a refresh `Err` as NON-fatal (log + let
+//!     recovery self-heal), never as corruption. **Resolved (spike #262) — the server rotates
 //!     (Medium-High):** Anthropic's token endpoint issues a NEW refresh token on each
 //!     exchange — exactly what this engine's own `refresh_token_rotated` telemetry (the
 //!     AC-3 section above) measures. The new-token half is directly observed; the

@@ -15,6 +15,13 @@ decision_makers: [Oleksii PELYKH (maintainer)]
 and guarded in CI (`scripts/check-no-security-framework.sh`); this ADR captures the
 rationale (see #201, #195/A3; originating #1, #2).
 
+**Amended 2026-11-12 (#1695) — see [ADR-0040](0040-keychain-write-past-security-i-line-limit-goes-on-argv.md).**
+The stdin rule under § Consequences keeps one bounded exception: a write whose `security -i`
+command line is not one well-formed read (over 4095 bytes including its `\n`, or carrying an
+interior `\n` or a NUL) goes on argv as `add-generic-password -U … -X <hex> <keychain>`, because
+`security -i` splits a longer line and stores a truncated secret. The zero-FFI decision and the
+`apple-tool:` reasoning are unchanged: the same `/usr/bin/security` binary does the write.
+
 ## Context
 
 `sessiometer` reads and rewrites the macOS **login-keychain** generic-password item
@@ -35,9 +42,11 @@ README § Prerequisites).
 
 ## Decision
 
-**All keychain access goes through the `/usr/bin/security` CLI, driven as a
-subprocess. The Security.framework SDK is never linked — zero FFI for keychain
-access** (`src/keychain.rs`; `const SECURITY: &str = "/usr/bin/security"`).
+**All keychain access goes through the `/usr/bin/security` CLI, driven as a subprocess.
+The Security.framework SDK is never linked — zero FFI for keychain access**
+(`src/keychain.rs`; `const SECURITY: &str = "/usr/bin/security"`). *(Amended: the constant
+now lives in `src/security_write.rs`, which `src/keychain.rs` and `src/stash.rs` import —
+[ADR-0040](0040-keychain-write-past-security-i-line-limit-goes-on-argv.md).)*
 
 A CI guard, `scripts/check-no-security-framework.sh` (wired in
 `.github/workflows/ci.yml`), fails the build if `security-framework` appears anywhere
@@ -75,7 +84,9 @@ write path (#1, #2).
   the classic-ACL path), and `add-generic-password -U` is atomic in place — the
   foundation the no-torn-swap invariant builds on (ADR-0003).
 - The secret is fed to `security -i` on **stdin**, never argv, so the blob never
-  appears in this process's command line (#39).
+  appears in this process's command line (#39). *(Amended: one bounded exception, a
+  write whose line is not one well-formed `security -i` read, goes on argv as `-X <hex>` —
+  [ADR-0040](0040-keychain-write-past-security-i-line-limit-goes-on-argv.md).)*
 - The `apple-tool:`-ride and atomicity are guarded by CI (the SDK-linkage guard) and
   re-checked manually against a live token on Claude Code auth bumps (`src/swap.rs`
   § deferred live checks).

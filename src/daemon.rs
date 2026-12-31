@@ -319,7 +319,10 @@ const LOCK_BACKOFF_BASE: Duration = Duration::from_secs(1);
 /// locked cycle from [`LOCK_BACKOFF_BASE`] but never exceeds this, settling at one
 /// read attempt per minute — prompt to resume on unlock, yet not a busy-spin on a
 /// keychain that stays locked. The daemon NEVER auto-unlocks or prompts; a locked
-/// keychain is the operator's to open (a non-interactive read just fails, exit 36).
+/// keychain is the operator's to open (a non-interactive read just fails with
+/// exit 36, a write with exit 152 where no unlock prompt is raised, and both are
+/// [`Error::KeychainLocked`]; at an unlocked console a write's `security` may raise the
+/// prompt and wait instead).
 const LOCK_BACKOFF_CAP: Duration = Duration::from_secs(60);
 
 /// Largest exponent applied to the rate-limit / transient poll back-off (issue
@@ -4157,7 +4160,9 @@ where
     /// edge-triggered: emitted ONCE when the lock is first observed (guarded by
     /// `signaled_keychain_locked`), not every backed-off retry. The daemon NEVER
     /// auto-unlocks or prompts — a locked keychain is the operator's to open; a
-    /// non-interactive read just fails (exit 36), and the daemon waits it out.
+    /// non-interactive read just fails (exit 36; a write exits 152 where no unlock prompt
+    /// is raised, and may wait on the prompt at an unlocked console; both exits are
+    /// [`Error::KeychainLocked`]), and the daemon waits it out.
     ///
     /// Takes the events the tick had ALREADY collected before it reached the canonical read rather
     /// than starting a fresh vec (issue #1443): the disk-versus-memory roster check runs at the
@@ -18979,6 +18984,13 @@ mod tests {
             Error::CredentialNotFound,
             Error::CredentialAmbiguous { count: 2 },
             Error::KeychainLocked { op: "read" },
+            Error::KeychainPathNotAbsolute(PathBuf::from("login.keychain-db")),
+            Error::KeychainWriteTooLong,
+            Error::KeychainWriteSpawn(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            Error::KeychainWriteIo {
+                op: "collect the `security` exit status",
+                source: std::io::Error::from(std::io::ErrorKind::BrokenPipe),
+            },
             Error::Keychain {
                 op: "write",
                 code: 1,

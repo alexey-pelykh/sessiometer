@@ -134,9 +134,11 @@ pub(crate) fn usage_velocity(prev: &Usage, next: &Usage) -> (Option<i16>, Option
 
 /// Map a swap-engine failure to the redacted wire reason for a `swap` ack (issue #167). The two
 /// SAFETY aborts `force` can NEVER bypass get their own codes — a LOCKED keychain
-/// ([`Error::KeychainLocked`], the engine's step-1 read aborts even under `force`) and a contended
-/// single-writer swap lock ([`Error::SwapLockBusy`], fail-closed) — so the "force cannot bypass the
-/// locked-keychain abort" invariant is observable in the ack. A canonical that is GONE
+/// ([`Error::KeychainLocked`], met at the engine's step-1 read or at its step-2 re-stash (either
+/// half) or step-3 canonical write, and an abort even under `force`; what each leaves written is
+/// on [`SwapRejection::KeychainLocked`]) and a contended single-writer swap lock
+/// ([`Error::SwapLockBusy`], fail-closed) — so the "force cannot bypass the locked-keychain abort"
+/// invariant is observable in the ack. A canonical that is GONE
 /// ([`Error::CredentialNotFound`], scrubbed since the daemon last resolved active) routes to the
 /// recovery signal (adopt-target is the standalone path); everything else is the opaque `Failed`.
 pub(crate) fn classify_swap_failure(err: &Error) -> SwapRejection {
@@ -149,14 +151,15 @@ pub(crate) fn classify_swap_failure(err: &Error) -> SwapRejection {
 }
 
 /// Map a capture failure (from the #357 [`capture_locked`](crate::capture::capture_locked)
-/// primitive, or a post-stash roster save) to the redacted wire reason for a `capture` ack (issue
-/// #359) — the capture counterpart of [`classify_swap_failure`]. The two SAFETY aborts get their own
-/// codes: a LOCKED keychain ([`Error::KeychainLocked`], the token read aborts even mid-capture) and
-/// a contended single-writer swap lock ([`Error::SwapLockBusy`], fail-closed BEFORE any read). A
-/// missing active account — not logged in to Claude Code (an absent / no-`oauthAccount`
-/// `~/.claude.json`) or the canonical credential gone — routes to
-/// [`CaptureRejection::NoActiveAccount`]; everything else (an I/O error, a roster save failure) is
-/// the opaque `Failed`. Secret-free by construction: it inspects only the error's discriminant.
+/// primitive, or a post-stash roster save) to the redacted wire reason for a `capture` ack
+/// (issue #359) — the capture counterpart of [`classify_swap_failure`]. The two SAFETY aborts
+/// get their own codes: a LOCKED keychain ([`Error::KeychainLocked`], met at the token read or
+/// at the stash write, either of which aborts the capture) and a contended single-writer swap
+/// lock ([`Error::SwapLockBusy`], fail-closed BEFORE any read). A missing active account — not
+/// logged in to Claude Code (an absent / no-`oauthAccount` `~/.claude.json`) or the canonical
+/// credential gone — routes to [`CaptureRejection::NoActiveAccount`]; everything else (an I/O
+/// error, a roster save failure) is the opaque `Failed`. Secret-free by construction: it
+/// inspects only the error's discriminant.
 ///
 /// The prior-configuration refusal (issue #1441) gets its own code rather than the opaque `Failed`
 /// for the same reason the two SAFETY aborts do: it is not a fault, it is a REFUSAL the operator can

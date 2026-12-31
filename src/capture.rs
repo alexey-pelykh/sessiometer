@@ -272,7 +272,8 @@ where
 ///     "login cancelled, nothing captured" and exit `0` (nothing was written).
 ///   - **failed** — the engine or the reconcile aborted (e.g. a LOCKED KEYCHAIN, which aborts
 ///     ONE-SHOT with no wait loop); the error propagates and `main` maps it to the existing
-///     taxonomy ([`Error::exit_code`] — a locked keychain, `security` exit 36, is exit `4`).
+///     taxonomy ([`Error::exit_code`] — a locked keychain is exit `4`, whether `security` exits
+///     36 or, on a write, 152).
 ///
 /// The `[login]` config block supplies the capture timeout and an optional `claude` binary
 /// override (both defaulted when no `config.toml` exists yet — the first login precedes it).
@@ -1562,6 +1563,132 @@ mod tests {
     // `~/.claude.json`.
     fn absent_claude_json(dir: &std::path::Path) -> std::path::PathBuf {
         dir.join("claude.json")
+    }
+
+    /// A capture whose stash write meets a locked keychain at the credential half aborts
+    /// with the locked exit code and the `keychain-locked` ack, and stashes nothing; no
+    /// report is returned, so no roster row is persisted.
+    #[tokio::test]
+    async fn a_lock_at_the_capture_stash_write_stashes_nothing() {
+        let stash = FakeAccountStash::empty();
+        stash.set_write_lock(crate::stash::FakeStashWriteLock::AtCredentialHalf);
+        let Err(err) = run_capture(
+            Credential::new(b"token-1".to_vec()),
+            oauth("u-1"),
+            &stash,
+            None,
+            Some("work"),
+        )
+        .await
+        else {
+            panic!("a write-time lock must abort the capture");
+        };
+        assert!(
+            matches!(err, Error::KeychainLocked { op: "stash write" }),
+            "got {err:?}"
+        );
+        assert_eq!(err.exit_code(), 4, "the locked exit code");
+        assert_eq!(
+            crate::daemon::classify_capture_failure(&err),
+            crate::daemon::CaptureRejection::KeychainLocked,
+            "the daemon acks it as keychain-locked"
+        );
+        assert!(
+            !stash.holds_credential_half("Sessiometer/u-1"),
+            "nothing stashed"
+        );
+    }
+
+    /// A lock that lands between the stash's two halves leaves the credential half alone,
+    /// which reads back as an incomplete stash, and the capture still aborts with no
+    /// report, as `CaptureRejection::KeychainLocked`'s doc says.
+    #[tokio::test]
+    async fn a_lock_between_the_stash_halves_leaves_the_credential_half_alone() {
+        let stash = FakeAccountStash::empty();
+        stash.set_write_lock(crate::stash::FakeStashWriteLock::AtOauthAccountHalf);
+        let Err(err) = run_capture(
+            Credential::new(b"token-1".to_vec()),
+            oauth("u-1"),
+            &stash,
+            None,
+            Some("work"),
+        )
+        .await
+        else {
+            panic!("a write-time lock must abort the capture");
+        };
+        assert!(
+            matches!(err, Error::KeychainLocked { op: "stash write" }),
+            "got {err:?}"
+        );
+        assert_eq!(
+            crate::daemon::classify_capture_failure(&err),
+            crate::daemon::CaptureRejection::KeychainLocked,
+        );
+        stash.set_write_lock(crate::stash::FakeStashWriteLock::Open);
+        assert!(
+            stash.holds_credential_half("Sessiometer/u-1"),
+            "the credential half was written"
+        );
+        assert!(
+            matches!(
+                stash.read("Sessiometer/u-1").await,
+                Err(Error::StashIncomplete { .. })
+            ),
+            "a credential half alone reads back as an incomplete stash"
+        );
+    }
+
+    /// A `login` whose canonical write meets a locked keychain exits `4` with the stash it
+    /// wrote first left in place, and the canonical item untouched, as the README's `login`
+    /// section says of a lock met while writing.
+    #[tokio::test]
+    async fn a_lock_at_the_login_canonical_write_leaves_the_stash_written() {
+        let store = FakeCredentialStore::empty();
+        store
+            .write(&Credential::new(b"old-token".to_vec()))
+            .await
+            .unwrap();
+        store.set_write_locked(true);
+        let stash = FakeAccountStash::empty();
+        let dir = tempfile::tempdir().unwrap();
+
+        let Err(err) = run_login(
+            HarvestedLogin {
+                captured: stashed("u-new", b"fresh-token"),
+                activate: true,
+            },
+            &store,
+            &stash,
+            None,
+            None,
+            &absent_claude_json(dir.path()),
+        )
+        .await
+        else {
+            panic!("a write-time lock must abort the login");
+        };
+        assert!(
+            matches!(err, Error::KeychainLocked { op: "write" }),
+            "got {err:?}"
+        );
+        assert_eq!(err.exit_code(), 4, "the locked exit code");
+        store.set_write_locked(false);
+        assert_eq!(
+            store.read().await.unwrap().expose(),
+            b"old-token",
+            "the canonical item is untouched"
+        );
+        assert_eq!(
+            stash
+                .read("Sessiometer/u-new")
+                .await
+                .unwrap()
+                .credential
+                .expose(),
+            b"fresh-token",
+            "the stash written before the canonical stays written"
+        );
     }
 
     #[tokio::test]

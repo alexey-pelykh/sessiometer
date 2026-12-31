@@ -23,8 +23,9 @@
 //! drives `/usr/bin/curl` (absolute path, so a hijacked `PATH` cannot substitute
 //! a binary for this network call). No HTTP crate is pulled into the graph; the
 //! request rides the system tool that is always present on macOS. The bearer
-//! token is fed on `curl`'s **stdin** (a `--config -` file), so — unlike the
-//! keychain CLI's `-w <secret>` argv — it never appears in this process's argv.
+//! token is fed on `curl`'s **stdin** (a `--config -` file), so it never appears
+//! in this process's argv. Keychain writes ride `security -i` stdin too (#39); only
+//! a write whose line is not one `-i` read goes on argv, as `-X <hex>` (ADR-0040).
 //!
 //! ## HTTP outcome taxonomy (issue #5)
 //!

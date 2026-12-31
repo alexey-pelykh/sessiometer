@@ -51,9 +51,10 @@
 //! non-vacuous: its own tests plant each leak class and assert the scan catches
 //! it.
 //!
-//! Out of scope here: the argv `-w` exposure of the keychain CLI, a distinct
-//! surface tracked and minimized separately (issue #39). The METER covers OUTPUT
-//! channels, not this process's argv.
+//! Out of scope here: the keychain CLI's argv, a distinct surface tracked
+//! separately: writes ride `security -i` stdin (issue #39), and only a write
+//! whose line is not one `-i` read goes on argv, as `-X <hex>` (ADR-0040).
+//! The METER covers OUTPUT channels, not this process's argv.
 
 use crate::claude_state::OauthAccount;
 use crate::keychain::Credential;

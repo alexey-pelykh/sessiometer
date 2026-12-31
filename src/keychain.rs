@@ -59,9 +59,11 @@
 //!     strips so a read→write round-trip is byte-exact.
 //!   - **write** — `add-generic-password -U -s <service> -a <resolved-acct> -w <blob> <keychain>`,
 //!     fed to `security -i` on **stdin** (not argv) so the blob is never visible in
-//!     this process's command line (issue #39; `build/version-compat.md`). A blob
-//!     whose command line is too long for one `security -i` read goes on argv as
-//!     `-X <hex>` instead, rather than being stored truncated ([`crate::security_write`]).
+//!     this process's command line (issue #39; `build/version-compat.md`). The one
+//!     exception is a blob whose command line is not one well-formed `security -i` read
+//!     (over 4095 bytes, or carrying an interior `\n` or a NUL): it goes on argv as
+//!     `-X <hex>` instead, rather than being stored truncated (ADR-0040;
+//!     [`crate::security_write`]).
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -78,12 +80,11 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::error::{Error, Result};
 use crate::paths;
 use crate::security_write;
+// The absolute path to the system `security` tool, shared with every write: the canonical
+// write and the seed go through `security_write::write_generic_password`, and this
+// module's reads, resolves and deletes spawn the same pinned binary.
+use crate::security_write::SECURITY;
 use crate::sha256::sha256_hex;
-
-/// Absolute path to the system `security` tool. Absolute (not bare `security`
-/// resolved through `$PATH`) so a hijacked `PATH` cannot substitute a different
-/// binary for this security-sensitive call.
-const SECURITY: &str = "/usr/bin/security";
 
 /// The base generic-password service name Claude Code stores its credential
 /// under, for the **default** config dir (`~/.claude` — `CLAUDE_CONFIG_DIR` unset
@@ -595,107 +596,37 @@ fn read_args(service: &str, acct: &OsStr, keychain: &Path) -> Vec<OsString> {
     ]
 }
 
-/// Append `token` to `out` double-quoted and backslash-escaped for the
-/// `security -i` interactive tokenizer: escape `\` → `\\` and `"` → `\"`, then
-/// wrap in `"…"`. The tokenizer is **not** a shell — `$`, backticks, `;`, `|`
-/// and whitespace are all literal inside the quotes — so this suffices to carry
-/// an arbitrary single-line byte string as exactly one argument. Validated
-/// byte-exact across adversarial payloads (issue #39; `build/version-compat.md`).
-fn push_quoted(out: &mut Vec<u8>, token: &[u8]) {
-    out.push(b'"');
-    for &b in token {
-        if b == b'\\' || b == b'"' {
-            out.push(b'\\');
-        }
-        out.push(b);
-    }
-    out.push(b'"');
-}
-
-/// The `security -i` stdin line for the canonical write: an atomic in-place
-/// (`-U`) `add-generic-password` of the resolved item, every field double-quoted
-/// (incl. the blob). Feeding this on stdin keeps the blob off this process's argv
-/// — the spawned `security` carries only `-i` — closing the #2 residual risk
-/// (issue #39). The returned buffer holds the secret, so it is `Zeroizing`.
+/// The `security -i` line the canonical write composes for `blob`, built by
+/// [`security_write::interactive_line`]: the seam the line-sized round-trip and argv tests
+/// drive. Production code never composes a line here; it calls [`write_item`].
+#[cfg(test)]
 fn write_command_line(
     service: &str,
     acct: &OsStr,
     keychain: &Path,
     blob: &[u8],
 ) -> Zeroizing<Vec<u8>> {
-    // The interactive reader is line-based: an embedded newline would truncate
-    // the command. Real payloads (single-line OAuth JSON) never contain one. If one
-    // ever did, the split would NOT fail cleanly: as with an over-long line, the
-    // first fragment runs as a command of its own and stores a truncated secret
-    // (see `crate::security_write`, which `write_item` uses to avoid the latter).
-    debug_assert!(
-        !blob.contains(&b'\n'),
-        "interactive command line is newline-delimited"
-    );
-    let mut line = Vec::new();
-    line.extend_from_slice(b"add-generic-password -U -s ");
-    push_quoted(&mut line, service.as_bytes());
-    line.extend_from_slice(b" -a ");
-    push_quoted(&mut line, acct.as_bytes());
-    line.extend_from_slice(b" -w ");
-    push_quoted(&mut line, blob);
-    line.push(b' ');
-    push_quoted(&mut line, keychain.as_os_str().as_bytes());
-    line.push(b'\n');
-    Zeroizing::new(line)
-}
-
-/// Run one off-argv write: spawn `security -i` (argv is only `-i` — the blob
-/// rides stdin, never the process command line, issue #39), feed `line`, then
-/// close stdin so the CLI hits EOF and exits, and collect the result. `line`
-/// holds the secret and stays owned (and `Zeroizing`) at the call site.
-async fn run_interactive_write(line: &[u8]) -> Result<std::process::Output> {
-    use tokio::io::AsyncWriteExt;
-    let mut child = Command::new(SECURITY)
-        .arg("-i")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    // The whole write lands before `wait_with_output` drains stderr, so it rests on
-    // `line` fitting the pipe buffer — and nothing bounds `line`: neither the
-    // credential blob (uncapped all along) nor, since issue #711, the `$USER`-derived
-    // `acct`. Unreachable in practice (a deadlock needs a ~64 KiB `line` AND
-    // `security` filling its own stderr buffer in the same call), and capping the
-    // `acct` here would re-introduce the very divergence #711 closed — so the
-    // concurrent-drain hardening that removes the precondition for both is tracked as
-    // issue #747. Dropping the handle at the end of the statement closes the pipe → EOF.
-    child
-        .stdin
-        .take()
-        .expect("stdin was piped")
-        .write_all(line)
-        .await?;
-    Ok(child.wait_with_output().await?)
+    security_write::interactive_line(OsStr::new(service), acct, keychain, blob)
+        .expect("compose the -i line for an absolute test keychain")
 }
 
 /// Write `blob` as the secret of `(service, acct)` in `keychain`, mapping the exit
-/// through [`finish_write`]. The command goes to `security -i` on stdin, so the blob
-/// never lands on this process's argv (issue #39) — unless its line is too long for
-/// one `security -i` read, which would store a truncated blob; that one goes on argv
-/// as `-X` hex instead, as Claude Code does for the same item
-/// ([`crate::security_write`]).
+/// through [`finish_write`]. The channel is [`security_write`]'s one decision:
+/// `security -i` on stdin, so the blob never lands on this process's argv (issue #39),
+/// when the composed line is one well-formed read of at most 4095 bytes; otherwise argv
+/// `-X` hex, the documented exception of ADR-0040.
 async fn write_item(service: &str, acct: &OsStr, keychain: &Path, blob: &[u8]) -> Result<()> {
-    // `line` is the only heap copy of the escaped secret and is `Zeroizing`.
-    let line = write_command_line(service, acct, keychain, blob);
-    let output = if security_write::fits_interactive_read(&line) {
-        run_interactive_write(&line).await?
-    } else {
-        security_write::run_argv_hex_write(OsStr::new(service), acct, keychain, blob).await?
-    };
-    finish_write(output.status.success(), output.status.code().unwrap_or(-1))
+    let status =
+        security_write::write_generic_password(OsStr::new(service), acct, keychain, blob).await?;
+    finish_write(status.success(), status.code().unwrap_or(-1))
 }
 
-/// Map a non-zero `security` exit `code` to a typed error. `36` is
-/// `errSecInteractionNotAllowed` (locked keychain); `44` is item-not-found.
+/// Map a non-zero `security` exit `code` to a typed error. A locked-keychain code
+/// ([`security_write::is_locked_keychain_exit`], which records the set and its
+/// measurement) is [`Error::KeychainLocked`]. `44` is item-not-found.
 fn keychain_error(op: &'static str, code: i32) -> Error {
     match code {
-        36 => Error::KeychainLocked { op },
+        c if security_write::is_locked_keychain_exit(c) => Error::KeychainLocked { op },
         44 => Error::CredentialNotFound,
         _ => Error::Keychain { op, code },
     }
@@ -994,8 +925,14 @@ pub(crate) struct FakeCredentialStore {
     slot: RefCell<Option<Credential>>,
     /// When set, [`read`](CredentialStore::read) returns [`Error::KeychainLocked`]
     /// — the in-memory analog of a locked login keychain (exit 36), so the daemon's
-    /// locked-path backoff (#13) is testable without a real keychain.
+    /// locked-path backoff (#13) is testable without a real keychain. Read-only: a
+    /// write still succeeds, which the tests that lock and then expect a write rely on.
     locked: Cell<bool>,
+    /// When set, [`write`](CredentialStore::write) returns [`Error::KeychainLocked`]
+    /// (`op: "write"`) and changes nothing — the in-memory analog of a write met by a
+    /// locked keychain (exit 152, ADR-0040). Separate from `locked`, which fails reads
+    /// only, so a test can lock the write alone, as a lock that lands after a read does.
+    write_locked: Cell<bool>,
     /// When set, [`read`](CredentialStore::read) returns [`Error::CredentialNotFound`]
     /// — the in-memory analog of an ABSENT canonical item (exit 44, an empty keychain),
     /// so the adopt-target recovery (#212) is testable against a scrubbed canonical. A
@@ -1029,6 +966,7 @@ impl FakeCredentialStore {
         Self {
             slot: RefCell::new(None),
             locked: Cell::new(false),
+            write_locked: Cell::new(false),
             not_found: Cell::new(false),
             unreadable: Cell::new(false),
             ambiguous: Cell::new(None),
@@ -1039,6 +977,13 @@ impl FakeCredentialStore {
     /// locked, `read` returns [`Error::KeychainLocked`] (issue #13).
     pub(crate) fn set_locked(&self, locked: bool) {
         self.locked.set(locked);
+    }
+
+    /// Simulate a write meeting a locked keychain (`true`): while set, `write` returns
+    /// [`Error::KeychainLocked`] with `op: "write"` and leaves the item as it was. Reads
+    /// are unaffected; [`set_locked`](Self::set_locked) is the read-side knob.
+    pub(crate) fn set_write_locked(&self, write_locked: bool) {
+        self.write_locked.set(write_locked);
     }
 
     /// Simulate the canonical item being ABSENT (`true`) — `read` returns
@@ -1094,6 +1039,9 @@ impl CredentialStore for FakeCredentialStore {
     }
 
     async fn write(&self, credential: &Credential) -> Result<()> {
+        if self.write_locked.get() {
+            return Err(Error::KeychainLocked { op: "write" });
+        }
         *self.slot.borrow_mut() = Some(credential.clone());
         // An `add-generic-password -U` creates the item if it was absent, so a write
         // clears the gone-canonical signal — a post-write re-read now finds it.
@@ -1132,9 +1080,11 @@ impl CredentialStore for FakeCredentialStore {
 /// issue #101 AC-2).
 #[allow(dead_code)]
 pub(crate) trait IsolatedKeychain {
-    /// Seed the isolated item with `blob` — `add-generic-password -U` fed to
-    /// `security -i` on stdin, so the blob never lands on this process's argv (#39),
-    /// under the `apple-tool:` identity (#101 AC-2).
+    /// Seed the isolated item with `blob` — `add-generic-password -U` through
+    /// [`security_write`]'s one channel decision, under the `apple-tool:` identity
+    /// (#101 AC-2). A blob whose line is one well-formed `security -i` read rides stdin,
+    /// so it never lands on this process's argv (#39); any other blob goes on argv as
+    /// `-X <hex>`, the documented exception of ADR-0040.
     async fn seed(&self, blob: &[u8]) -> Result<()>;
     /// Read the (CC-refreshed) blob back — `find-generic-password -w`, silent under
     /// the preserved `apple-tool:` partition (#101 AC-2).
@@ -1149,9 +1099,9 @@ pub(crate) trait IsolatedKeychain {
 }
 
 /// Real isolated keychain item, driving `/usr/bin/security` against the login
-/// keychain (issue #102). Reuses the canonical item's off-argv `security -i` write
-/// and `-w` read primitives, addressing the config-dir-suffixed service under the
-/// `acct` CC itself would derive.
+/// keychain (issue #102). Reuses the canonical item's write (stdin `security -i`, or argv
+/// `-X` past one read — ADR-0040) and `-w` read primitives, addressing the
+/// config-dir-suffixed service under the `acct` CC itself would derive.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct IsolatedKeychainItem {
     /// The config-dir-suffixed service ([`service_for_config_dir`]) of the spawned
@@ -1470,6 +1420,10 @@ impl IsolatedServiceReaper for IsolatedService {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "keychain_formulate_tests.rs"]
+mod formulate_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1815,24 +1769,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn push_quoted_wraps_and_escapes_only_backslash_and_quote() {
-        let mut out = Vec::new();
-        push_quoted(&mut out, b"plain");
-        assert_eq!(out, b"\"plain\"");
-
-        // `"` → `\"` and `\` → `\\`, wrapped in quotes.
-        let mut out = Vec::new();
-        push_quoted(&mut out, br#"a"b\c"#);
-        assert_eq!(out, br#""a\"b\\c""#);
-
-        // Whitespace and shell metacharacters are literal — the interactive
-        // tokenizer is not a shell, so nothing else needs escaping.
-        let mut out = Vec::new();
-        push_quoted(&mut out, b"a b$c`d;e|f&g");
-        assert_eq!(out, b"\"a b$c`d;e|f&g\"");
     }
 
     #[test]
@@ -2347,6 +2283,35 @@ class: "genp"
     /// Drives the real `security` CLI end-to-end against a throwaway keychain
     /// (created, used, and deleted here) — never the login keychain. macOS-only:
     /// `/usr/bin/security` is the system under test.
+    ///
+    /// Two residuals, both in issue #1695's frozen contributor test
+    /// `write_round_trips_a_blob_on_both_sides_of_the_interactive_line_limit`. It does not
+    /// carry the two checks the boundary tests in `src/keychain_formulate_tests.rs` run
+    /// before a live write:
+    ///
+    /// - Its 4095-byte leg writes on `security -i` with no check that this host reads such a
+    ///   line whole
+    ///   (`security_write::test_support::assert_the_host_reads_a_4095_byte_interactive_line_whole`).
+    ///   On a host whose read bound is shorter than 4095 bytes, a shrink of three bytes or more
+    ///   can send the write out of the pinned keychain: on the unfixed path, a 4098-byte line
+    ///   whose split cut only the keychain path's last byte landed the write in the default
+    ///   keychain (measured once, macOS 27.0.1).
+    /// - Its legs run with no planner check before the write
+    ///   (`security_write::test_support::assert_planned_channel`). The assert before each write
+    ///   is `fits_interactive_read`, which reads the line's length, not the channel the planner
+    ///   picks. A planner that regressed to sending long lines to `-i` would send the
+    ///   `3 * limit` leg there, where the split stores a truncated prefix of the secret in the
+    ///   default keychain (the `≥ 4098` row of ADR-0040 § Context). The `limit + 1` leg would
+    ///   not leave the pinned keychain: a 4096-byte line split there still stores whole and
+    ///   exits 0 (issue #1695's measured table, macOS 26). A constant raised to 4098 or more
+    ///   would send the `limit` leg to `-i` past the host's 4095-byte read instead, with the
+    ///   same risk.
+    ///
+    /// So a tree whose planner or bound has moved runs this module only under a sandboxed
+    /// `HOME` whose default keychain is a throwaway, never under the user's own.
+    /// `security_write`'s `write_generic_password_runs_the_runner_its_channel_decision_names`
+    /// is the one over-limit live write this change added with no planner check before it. It
+    /// is benign at its literal 4096 bytes, for the same reason as the `limit + 1` leg.
     #[cfg(target_os = "macos")]
     mod real_cli {
         use super::*;
@@ -2588,10 +2553,12 @@ class: "genp"
 
         #[tokio::test]
         async fn write_round_trips_a_blob_with_shell_metacharacters() {
-            // The off-argv `security -i` path must carry an arbitrary single-line
-            // blob byte-exact — including every character that would matter to a
-            // shell or a naive tokenizer: spaces, double quotes, backslashes, and
-            // `$`/backticks/`;`/`|`/`&`. (The canonical blob is opaque to us.)
+            // A short blob's line is one `security -i` read, so it goes on stdin, off
+            // argv, and that path must carry it byte-exact — including every character
+            // that would matter to a shell or a naive tokenizer: spaces, double quotes,
+            // backslashes, and `$`/backticks/`;`/`|`/`&`. (The canonical blob is opaque
+            // to us. A blob whose line is not one read goes on argv as `-X` hex instead,
+            // ADR-0040.)
             let (_dir, kc) = fresh_keychain();
             seed(&kc, "sessiometer-meta-acct", "seed-token");
             let store = RealCredentialStore::for_keychain(kc.clone());
@@ -2651,6 +2618,11 @@ class: "genp"
         /// stdin open after feeding it the command — the CLI runs the line but
         /// stays alive reading stdin — then snapshot its argv via `ps`. The
         /// sentinel blob must be absent; argv is only `-i`.
+        ///
+        /// Covers the stdin branch only: a line that is not one well-formed `-i` read goes
+        /// on argv as `-X` hex by design (ADR-0040). The same check at a line of exactly
+        /// 4095 bytes is
+        /// `formulate_tests::real_cli::the_blob_never_appears_in_the_process_argv_at_a_4095_byte_line`.
         #[test]
         fn the_blob_never_appears_in_the_process_argv() {
             use std::io::Write as _;
@@ -2666,11 +2638,10 @@ class: "genp"
                 SENTINEL.as_bytes(),
             );
 
-            let mut child = StdCommand::new(SECURITY)
-                .arg("-i")
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
+            // The base of the command the production `-i` arm spawns. `ps` watches this
+            // test's own process, not the arm's; the arm's own command and which arm a
+            // write takes are pinned in `security_write`.
+            let mut child = security_write::interactive_command()
                 .spawn()
                 .expect("spawn security -i");
             let mut stdin = child.stdin.take().expect("piped stdin");
@@ -2745,8 +2716,9 @@ class: "genp"
                 "the isolated service must be suffixed, never the bare canonical"
             );
 
-            // A blob carrying shell metacharacters, to prove the off-argv `security -i`
-            // seed path is byte-exact for the isolated item too.
+            // A short blob carrying shell metacharacters, whose line is one `security -i`
+            // read: it proves the seed's stdin path, off argv, is byte-exact for the
+            // isolated item too (a longer blob goes on argv as `-X` hex, ADR-0040).
             let blob = br#"{"claudeAiOauth":{"accessToken":"sk-ant-oat-X $y `z` ;|&","refreshToken":"sk-ant-ort-X","expiresAt":9999999999999}}"#;
             item.seed(blob).await.expect("seed isolated item");
 

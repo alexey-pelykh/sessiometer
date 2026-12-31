@@ -12,7 +12,10 @@ to the maintainer at **oleksii@pelykhconsulting.eu**.
 Include, as far as you can:
 
 - what the issue is and the impact you see — for example credential disclosure, a
-  weakened keychain ACL, or a secret reaching `argv` / a log line;
+  weakened keychain ACL, a secret reaching a log line, or a secret reaching `argv`
+  outside the
+  [ADR-0040](docs/adr/0040-keychain-write-past-security-i-line-limit-goes-on-argv.md)
+  exception;
 - the version (`sessiometer --version`) and your macOS and Claude Code versions;
 - steps to reproduce; and
 - any proof-of-concept.
@@ -43,12 +46,41 @@ The credential-safety properties `sessiometer` is designed around:
   preserves it. A CI guard fails the build if `security-framework` enters the
   dependency graph. See
   [ADR-0002](docs/adr/0002-keychain-via-security-cli-zero-ffi.md).
-- **Secrets never on the command line.** The bearer token is fed to `security` and
-  `curl` on **stdin** (`security -i`, `curl --config -`), never as an argument, so
-  it cannot leak through `ps` or a process listing.
-- **Secrets zeroized in memory.** Credential blobs are held in `Zeroizing` buffers
-  that wipe on drop, and the credential type carries no `Debug` implementation, so
-  no secret is printable.
+- **Secrets never on the command line, with one bounded exception.** The bearer
+  token is fed to `security` and `curl` on **stdin** (`security -i`,
+  `curl --config -`), never as an argument, so it cannot leak through `ps` or a
+  process listing. The one exception is a keychain write whose `security -i` command
+  line is not one well-formed read (over 4095 bytes including its newline, or carrying
+  an interior newline or a NUL), such as a credential carrying many MCP OAuth tokens.
+  It goes on argv as `add-generic-password -U … -X <hex> <keychain>`, the same form
+  Claude Code uses for the same item, because `security -i` would split it and store a
+  truncated secret. While that write runs, the hex-encoded credential is in the
+  `security` process's argv. It ran for tens to hundreds of milliseconds when measured,
+  a reading that holds only while `security` exits without waiting. If `security` waits
+  instead, as on an unlock prompt in a desktop session, the argv stays live until it
+  exits or until the write is cancelled, which ends the process. In that window another
+  local user can read it through setuid-root `/bin/ps`, and Endpoint Security or EDR
+  exec telemetry may record and retain it off the machine. If exec logs that may hold
+  such a write are exposed, re-authenticate the affected accounts. The exposed value is
+  the whole credential item, so it also holds the MCP servers' OAuth tokens stored
+  beside the Claude sign-in: revoke or re-authorise each of those at its own server
+  too. A stash's other half, the `oauthAccount` record, which carries the account's
+  email, is routed by the same test, so it too would go on argv if its line ever passed
+  one read; at today's sizes it does not. See
+  [ADR-0040](docs/adr/0040-keychain-write-past-security-i-line-limit-goes-on-argv.md).
+- **Secret buffers zeroized in memory.** Credential blobs are held in `Zeroizing`
+  buffers that wipe on drop, and the credential type carries no `Debug`
+  implementation, so no secret is printable. The wipe covers the buffer a credential
+  is kept in, not every copy made on the way to it. On the write path, the
+  `security -i` command line that carries a secret is allocated once at its exact
+  length, so no reallocation leaves an unwiped copy of it behind. The write path's
+  exception is the argv write above: the hex string sessiometer builds is
+  `Zeroizing`, but the copies of it that `Command` and the kernel make cannot be
+  wiped (see
+  [ADR-0040](docs/adr/0040-keychain-write-past-security-i-line-limit-goes-on-argv.md)).
+  A keychain read is not covered the same way: it collects `security`'s output in a
+  buffer that grows as it fills, so earlier copies of credential bytes can stay in
+  freed memory unwiped.
 - **Least-privilege files.** State files are `0600` and directories `0700`, each
   checked to be owned by the current user; the home directory is resolved from the
   password database rather than `$HOME`, so a spoofed environment cannot redirect

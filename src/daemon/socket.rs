@@ -510,13 +510,22 @@ pub(crate) enum SwapRejection {
     /// `use --force` path, decoupled from this channel per the issue.
     NoActiveAccount,
     /// The keychain is LOCKED — a SAFETY abort the swap engine makes even under `force` (locked ≠
-    /// gone; retry when unlocked). ZERO writes.
+    /// gone; retry when unlocked). Met at the engine's step-1 read, it aborts with ZERO writes. Met
+    /// at the step-2 re-stash or the step-3 canonical write (ADR-0040), it leaves the canonical item
+    /// untouched, but a step-3 lock leaves the step-2 re-stash written. A lock met between the
+    /// step-2 re-stash's two halves leaves its credential half rewritten with the outgoing account's
+    /// fresh token, and the stash still reads whole: its `oauthAccount` half already held the
+    /// preserved value.
     KeychainLocked,
     /// The single-writer swap lock (issue #64) stayed held the whole bounded wait — fail-closed,
     /// ZERO writes. `force` never bypasses the lock.
     SwapLockBusy,
     /// The swap engine aborted for another reason (a wrong-identity re-stash guard #211, an I/O
-    /// error). ZERO writes.
+    /// error). The guard refuses before any write. A failure after the step-2 re-stash, or
+    /// between that stash's two halves, can leave that earlier write in place. A write that
+    /// failed after its `security` started (`Error::KeychainWriteIo`) leaves that write's own
+    /// item unknown: a step-3 canonical write that failed that way may already hold the incoming
+    /// credential.
     Failed,
 }
 
@@ -673,8 +682,10 @@ pub(crate) enum CaptureRejection {
     /// No active account to capture: not logged in to Claude Code (absent / unreadable
     /// `~/.claude.json` identity), or the canonical credential is gone. Nothing was stashed.
     NoActiveAccount,
-    /// The keychain is LOCKED — a SAFETY abort the capture makes when reading the active credential
-    /// (locked ≠ gone; retry when unlocked). ZERO writes.
+    /// The keychain is LOCKED — a SAFETY abort the capture makes at the active-credential read or
+    /// at the stash write (locked ≠ gone; retry when unlocked). Neither writes the roster. A lock at
+    /// the read stores nothing; a lock at the stash write stores nothing unless it lands between
+    /// the stash's two halves, which can leave the credential half written.
     KeychainLocked,
     /// The single-writer swap lock (issue #64) stayed held the whole bounded wait — fail-closed,
     /// ZERO work (no read, no stash, no roster write). The #357 primitive acquires the lock BEFORE
@@ -682,7 +693,8 @@ pub(crate) enum CaptureRejection {
     SwapLockBusy,
     /// The capture aborted for another reason (an I/O error, or the post-stash roster save failed).
     /// Stash-before-roster ordering (#6) means a save failure leaves an inert ORPHAN stash, never a
-    /// partial or duplicate roster row.
+    /// partial or duplicate roster row. A stash write that failed after its `security` started
+    /// (`Error::KeychainWriteIo`) leaves that half's own item unknown.
     Failed,
     /// `config.toml` is absent while durable local state says this machine HAS been configured
     /// (issue #1441, design D-1 / D-5 — [`crate::witness`]). The append-only write would have

@@ -50,11 +50,18 @@ enum SwapRejection: String, Equatable {
     case cooldown
     /// No active account to swap AWAY from (or its canonical credential is gone).
     case noActiveAccount = "no-active-account"
-    /// The keychain is LOCKED — a SAFETY abort the engine makes even under `force`. ZERO writes.
+    /// The keychain is LOCKED — a SAFETY abort the engine makes even under `force`. Met at the step-1 read,
+    /// ZERO writes; met at the step-2 re-stash or step-3 canonical write, the canonical item is untouched, but
+    /// a step-3 lock leaves the step-2 re-stash written. A lock met between the step-2 re-stash's two halves
+    /// leaves its credential half rewritten with the outgoing account's fresh token, and the stash still reads
+    /// whole: its `oauthAccount` half already held the preserved value.
     case keychainLocked = "keychain-locked"
     /// The single-writer swap lock stayed held the whole bounded wait — fail-closed. ZERO writes.
     case swapLockBusy = "swap-lock-busy"
-    /// The swap engine aborted for another reason (a wrong-identity guard, an I/O error). ZERO writes.
+    /// The swap engine aborted for another reason (a wrong-identity guard, an I/O error). The guard refuses
+    /// before any write. A failure after the step-2 re-stash, or between that stash's two halves, can leave
+    /// that earlier write in place. A write that failed after its `security` started leaves that write's own
+    /// item unknown: a step-3 canonical write that failed that way may already hold the incoming credential.
     case failed
 }
 

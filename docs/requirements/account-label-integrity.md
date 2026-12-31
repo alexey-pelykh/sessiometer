@@ -1657,7 +1657,7 @@ why. Where a state keeps today's presentation, the row says so rather than inven
 | Populated | `Captured`, `Refreshed`, `Onboarded` or `Revived`, plus F1's collision report, F2's previous label and F3's shared-credential report, each only when it applies (since 2026-11-03, design § 12.3 C-8: F2's previous label only on a CLI revive made with `--rename`, a replaced holder named by uuid under `--overwrite`, and no collision report, since no completed write creates one) |
 | Error — network | The login spawn fails: today's error, with no roster change and no report |
 | Error — auth | An incomplete login, timed out or cancelled: today's message, with no roster change |
-| Error — permission | A locked keychain: today's error, with no write |
+| Error — permission | A locked keychain: today's error. A lock met while reading writes nothing; one met while writing can leave an earlier write of the same capture or login in place |
 | Partial | The stash was written and the roster save failed: today's error, and an orphan stash (F10) |
 | Stale | N/A: the reply reports the write it has just made |
 | Offline | No daemon running: the write succeeds, the reload notice is best-effort, and the reply is unchanged |
