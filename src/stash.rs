@@ -34,7 +34,7 @@
 //! their ACL identity is irrelevant — the `apple-tool:` preservation that matters
 //! for the canonical item does not apply here.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -44,18 +44,18 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use tokio::process::Command;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 use crate::claude_state::OauthAccount;
 use crate::error::{Error, Result};
 use crate::keychain::Credential;
 use crate::paths;
+use crate::security_write;
 
-/// Absolute path to the system `security` tool — absolute (not `$PATH`-resolved)
-/// so a hijacked `PATH` cannot substitute a different binary for this
-/// security-sensitive call. Mirrors [`crate::keychain`]'s constant; kept local to
-/// avoid coupling the two keychain modules.
-const SECURITY: &str = "/usr/bin/security";
+// The absolute path to the system `security` tool, shared with every write: the stash's
+// writes go through `security_write::write_generic_password`, and its reads and deletes
+// spawn the same pinned binary.
+use crate::security_write::SECURITY;
 
 /// The `acct` attribute under which the raw credential blob is stored.
 const ACCT_CREDENTIAL: &str = "credential";
@@ -123,11 +123,17 @@ impl RealAccountStash {
         }
     }
 
-    /// `add-generic-password -U` one item, storing `payload` as the secret —
-    /// driven through `security -i` (the command on stdin) so `payload` never
+    /// `add-generic-password -U` one item, storing `payload` as the secret, through
+    /// [`security_write::write_generic_password`]'s one channel decision. A payload
+    /// whose line is one well-formed `security -i` read rides stdin, so it never
     /// reaches this process's argv (issue #39). This matters most for the
     /// `oauthAccount` half, whose hex carries the account's email: the previously
-    /// accepted argv exposure (wider than #2's opaque-token case) is now closed.
+    /// accepted argv exposure (wider than #2's opaque-token case) is closed for it
+    /// while that half's line stays one read, which its size makes the expected case
+    /// though nothing enforces it. The exception is any payload whose line is not one
+    /// well-formed read — a credential carrying `mcpOAuth` tokens, or a line with an
+    /// interior newline or a NUL — which goes on argv as `-X` hex rather than being
+    /// stored truncated (ADR-0040).
     async fn add_item(
         &self,
         service: &str,
@@ -135,17 +141,17 @@ impl RealAccountStash {
         keychain: &Path,
         payload: &[u8],
     ) -> Result<()> {
-        // `line` (the command, payload included) is the only heap copy of the
-        // escaped secret and is `Zeroizing`; only `-i` ever reaches argv.
-        let line = write_item_command_line(service, acct, keychain, payload)?;
-        let output = run_interactive_write(&line).await?;
-        if output.status.success() {
+        let status = security_write::write_generic_password(
+            OsStr::new(service),
+            OsStr::new(acct),
+            keychain,
+            payload,
+        )
+        .await?;
+        if status.success() {
             Ok(())
         } else {
-            Err(stash_error(
-                "stash write",
-                output.status.code().unwrap_or(-1),
-            ))
+            Err(stash_error("stash write", status.code().unwrap_or(-1)))
         }
     }
 
@@ -182,7 +188,8 @@ impl RealAccountStash {
     /// `add_item` there is no secret payload (service + acct are non-secret config
     /// values), so this is a plain argv call — no `security -i` / #39 concern. A
     /// `44` (`errSecItemNotFound`) is mapped to `Ok`: the post-condition "the item
-    /// is gone" already holds, so deletes are idempotent. `36` maps to
+    /// is gone" already holds, so deletes are idempotent. A locked-keychain code
+    /// ([`security_write::is_locked_keychain_exit`]: `36` or `152`) maps to
     /// [`Error::KeychainLocked`] via [`stash_error`].
     async fn delete_item(&self, service: &str, acct: &str, keychain: &Path) -> Result<()> {
         let output = Command::new(SECURITY)
@@ -260,116 +267,6 @@ impl AccountStash for RealAccountStash {
     }
 }
 
-/// Append `token` to `out` double-quoted and backslash-escaped for the
-/// `security -i` interactive tokenizer (escape `\` → `\\` and `"` → `\"`, then
-/// wrap in `"…"`). The tokenizer is **not** a shell — whitespace, `$`, backticks,
-/// `;`, `|` are literal inside the quotes — so this carries an arbitrary
-/// single-line byte string as one argument (issue #39). Mirrors
-/// [`crate::keychain`]'s helper, kept local to avoid coupling the two modules.
-fn push_quoted(out: &mut Vec<u8>, token: &[u8]) {
-    out.push(b'"');
-    for &b in token {
-        if b == b'\\' || b == b'"' {
-            out.push(b'\\');
-        }
-        out.push(b);
-    }
-    out.push(b'"');
-}
-
-/// The keychain file's path as the bytes to embed in a `security` command line — per-target,
-/// because the two platforms disagree about what a path's bytes ARE.
-///
-/// On Unix `OsStrExt::as_bytes` is the byte-exact view and the only correct source: the
-/// command line is a BYTE stream, and a `to_string_lossy` would rewrite a non-UTF-8 keychain
-/// path into replacement characters and pin a keychain that does not exist — a silent wrong
-/// answer where this one is loud. Windows `OsStr` is UTF-16 and has no byte view at all;
-/// `to_str` is its lossless-or-nothing counterpart, so a path it cannot represent is REFUSED
-/// rather than mangled (issue #973).
-///
-/// The Windows arm is unreachable and unmeasured: [`SECURITY`] is `/usr/bin/security`, which
-/// that target does not have, so no Windows build reaches a [`RealAccountStash`] write. It
-/// exists so this module COMPILES there, which is the whole of what #973 claims for it —
-/// Claude Code stores its Windows credentials in a plaintext file rather than a Keychain, so
-/// this module's real port is a separate item and owns that arm's fate.
-#[cfg(unix)]
-fn keychain_path_bytes(keychain: &Path) -> Result<&[u8]> {
-    use std::os::unix::ffi::OsStrExt;
-    Ok(keychain.as_os_str().as_bytes())
-}
-
-/// See the `#[cfg(unix)]` sibling for the contract; this is the lossless-or-refuse arm.
-#[cfg(windows)]
-fn keychain_path_bytes(keychain: &Path) -> Result<&[u8]> {
-    keychain.to_str().map(str::as_bytes).ok_or_else(|| {
-        Error::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "the keychain path is not valid UTF-8 and cannot be encoded for a `security` \
-             command line without loss",
-        ))
-    })
-}
-
-/// The `security -i` stdin line for one stash write: an in-place (`-U`)
-/// `add-generic-password` of `(service, acct)`, pinning the keychain, every field
-/// double-quoted (incl. the payload). Fed on stdin so the payload stays off argv
-/// (issue #39). The returned buffer holds the secret, so it is `Zeroizing`.
-fn write_item_command_line(
-    service: &str,
-    acct: &str,
-    keychain: &Path,
-    payload: &[u8],
-) -> Result<Zeroizing<Vec<u8>>> {
-    // Line-based reader: a newline in `payload` would truncate the command. The
-    // stored halves never contain one (the credential is single-line OAuth JSON;
-    // the oauthAccount half is pure-ASCII hex) — and if one ever did, `security`
-    // exits non-zero and the caller surfaces it, never a silent partial write.
-    debug_assert!(
-        !payload.contains(&b'\n'),
-        "interactive command line is newline-delimited"
-    );
-    // Resolved BEFORE `line` exists, and that ordering is load-bearing rather than stylistic:
-    // `line` is a bare `Vec` until the `Zeroizing::new` at the end, so an early `?` taken
-    // AFTER the payload had been pushed would drop the escaped secret without wiping it —
-    // falsifying this module's own "the only heap copy of the escaped secret is `Zeroizing`"
-    // invariant. Every fallible step therefore happens while the buffer is still empty.
-    let keychain = keychain_path_bytes(keychain)?;
-    let mut line = Vec::new();
-    line.extend_from_slice(b"add-generic-password -U -s ");
-    push_quoted(&mut line, service.as_bytes());
-    line.extend_from_slice(b" -a ");
-    push_quoted(&mut line, acct.as_bytes());
-    line.extend_from_slice(b" -w ");
-    push_quoted(&mut line, payload);
-    line.push(b' ');
-    push_quoted(&mut line, keychain);
-    line.push(b'\n');
-    Ok(Zeroizing::new(line))
-}
-
-/// Run one off-argv write: spawn `security -i` (argv is only `-i` — the payload
-/// rides stdin, never the process command line, issue #39), feed `line`, close
-/// stdin so the CLI hits EOF and exits, and collect the result. Mirrors
-/// [`crate::keychain`]'s helper, kept local to avoid coupling the two modules.
-async fn run_interactive_write(line: &[u8]) -> Result<std::process::Output> {
-    use tokio::io::AsyncWriteExt;
-    let mut child = Command::new(SECURITY)
-        .arg("-i")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    // One small (< pipe-buffer) write — no stdin/stderr deadlock risk; dropping
-    // the handle closes the pipe → EOF.
-    child
-        .stdin
-        .take()
-        .expect("stdin was piped")
-        .write_all(line)
-        .await?;
-    Ok(child.wait_with_output().await?)
-}
-
 /// `find-generic-password` arguments (after the program name): read the secret of
 /// `(service, acct)`, pinning the keychain path.
 fn read_item_args(service: &str, acct: &str, keychain: &Path) -> Vec<OsString> {
@@ -408,21 +305,42 @@ fn strip_one_trailing_newline(mut bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
-/// Map a non-zero `security` exit `code` to a typed error. `36` is
-/// `errSecInteractionNotAllowed` (locked keychain); other codes are surfaced
-/// generically. (`44`/not-found is handled at the call site, where the stash
-/// service name is in scope for [`Error::StashIncomplete`].)
+/// Map a non-zero `security` exit `code` to a typed error. A locked-keychain code
+/// ([`security_write::is_locked_keychain_exit`], which records the set and its
+/// measurement) is [`Error::KeychainLocked`]. Other codes are surfaced generically.
+/// (`44`/not-found is handled at the call site, where the stash service name is in scope
+/// for [`Error::StashIncomplete`].)
 fn stash_error(op: &'static str, code: i32) -> Error {
     match code {
-        36 => Error::KeychainLocked { op },
+        c if security_write::is_locked_keychain_exit(c) => Error::KeychainLocked { op },
         _ => Error::Keychain { op, code },
     }
+}
+
+/// Where a [`FakeAccountStash`] write meets a locked keychain, if anywhere. The real
+/// stash writes two items in order, the credential half then the `oauthAccount` half
+/// ([`RealAccountStash`]'s `write`), and a lock can land at either.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FakeStashWriteLock {
+    /// No lock: every write succeeds.
+    Open,
+    /// The credential half's write meets the lock, so nothing is written.
+    AtCredentialHalf,
+    /// The credential half is written, and the `oauthAccount` half's write meets the lock.
+    AtOauthAccountHalf,
 }
 
 /// In-memory stash for hermetic tests of `capture`'s wiring.
 #[cfg(test)]
 pub(crate) struct FakeAccountStash {
     items: RefCell<HashMap<String, StashedAccount>>,
+    /// Services holding a credential half with no `oauthAccount` half: what a lock at
+    /// [`FakeStashWriteLock::AtOauthAccountHalf`] leaves for a service never stashed
+    /// before. [`read`](AccountStash::read) reports them as [`Error::StashIncomplete`], as
+    /// the real stash does when one half is absent.
+    credential_only: RefCell<HashMap<String, Credential>>,
+    write_lock: std::cell::Cell<FakeStashWriteLock>,
 }
 
 #[cfg(test)]
@@ -430,7 +348,21 @@ impl FakeAccountStash {
     pub(crate) fn empty() -> Self {
         Self {
             items: RefCell::new(HashMap::new()),
+            credential_only: RefCell::new(HashMap::new()),
+            write_lock: std::cell::Cell::new(FakeStashWriteLock::Open),
         }
+    }
+
+    /// Simulate a write meeting a locked keychain at `lock`, for every later write until
+    /// it is set back to [`FakeStashWriteLock::Open`]. Reads and deletes are unaffected.
+    pub(crate) fn set_write_lock(&self, lock: FakeStashWriteLock) {
+        self.write_lock.set(lock);
+    }
+
+    /// Whether `service` holds a credential half, with or without its `oauthAccount` half.
+    pub(crate) fn holds_credential_half(&self, service: &str) -> bool {
+        self.items.borrow().contains_key(service)
+            || self.credential_only.borrow().contains_key(service)
     }
 
     /// How many distinct stash services have been written.
@@ -447,6 +379,26 @@ impl FakeAccountStash {
 #[cfg(test)]
 impl AccountStash for FakeAccountStash {
     async fn write(&self, service: &str, account: &StashedAccount) -> Result<()> {
+        let locked = Error::KeychainLocked { op: "stash write" };
+        match self.write_lock.get() {
+            FakeStashWriteLock::Open => {}
+            FakeStashWriteLock::AtCredentialHalf => return Err(locked),
+            FakeStashWriteLock::AtOauthAccountHalf => {
+                // The credential half lands in place (`-U`); an existing `oauthAccount`
+                // half stays as it was, and a new service is left with no such half.
+                let mut items = self.items.borrow_mut();
+                match items.get_mut(service) {
+                    Some(existing) => existing.credential = account.credential.clone(),
+                    None => {
+                        self.credential_only
+                            .borrow_mut()
+                            .insert(service.to_owned(), account.credential.clone());
+                    }
+                }
+                return Err(locked);
+            }
+        }
+        self.credential_only.borrow_mut().remove(service);
         self.items
             .borrow_mut()
             .insert(service.to_owned(), account.clone());
@@ -466,80 +418,18 @@ impl AccountStash for FakeAccountStash {
     async fn delete(&self, service: &str) -> Result<()> {
         // Idempotent: removing an absent service is a no-op success.
         self.items.borrow_mut().remove(service);
+        self.credential_only.borrow_mut().remove(service);
         Ok(())
     }
 }
 
 #[cfg(test)]
+#[path = "stash_formulate_tests.rs"]
+mod formulate_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn push_quoted_wraps_and_escapes_only_backslash_and_quote() {
-        let mut out = Vec::new();
-        push_quoted(&mut out, b"plain");
-        assert_eq!(out, b"\"plain\"");
-
-        // `"` → `\"` and `\` → `\\`, wrapped in quotes.
-        let mut out = Vec::new();
-        push_quoted(&mut out, br#"a"b\c"#);
-        assert_eq!(out, br#""a\"b\\c""#);
-
-        // Whitespace and shell metacharacters are literal (not a shell).
-        let mut out = Vec::new();
-        push_quoted(&mut out, b"a b$c`d;e|f&g");
-        assert_eq!(out, b"\"a b$c`d;e|f&g\"");
-    }
-
-    #[test]
-    fn write_item_command_line_quotes_every_field_and_keeps_payload_off_argv() {
-        let kc = Path::new("/tmp/login.keychain-db");
-        let line = write_item_command_line(
-            "Sessiometer/11111111-1111-1111-1111-111111111111",
-            ACCT_CREDENTIAL,
-            kc,
-            br#"blob "x" \y"#,
-        )
-        .unwrap();
-        let expected = format!(
-            "add-generic-password -U -s \"Sessiometer/11111111-1111-1111-1111-111111111111\" -a \"credential\" -w \"blob \\\"x\\\" \\\\y\" \"{}\"\n",
-            kc.display()
-        );
-        assert_eq!(&line[..], expected.as_bytes());
-    }
-
-    /// The Windows arm of [`keychain_path_bytes`] is lossless-or-refuses (issue #973).
-    ///
-    /// Committed and `#[cfg(windows)]`, so it runs once that target builds — the same posture
-    /// as `crate::paths`' Windows tests, and for the same reason: the arm is type-checked
-    /// today and executed by nothing. The REFUSAL half is the half worth testing. A
-    /// `to_string_lossy` substitution passes any UTF-8-only assertion while silently pinning
-    /// a keychain that does not exist, and this is what fails against it.
-    #[cfg(windows)]
-    #[test]
-    fn the_windows_keychain_path_seam_is_lossless_or_refuses() {
-        use std::os::windows::ffi::OsStringExt;
-
-        let ok = Path::new(r"C:\Users\x\login.keychain-db");
-        assert_eq!(
-            keychain_path_bytes(ok).unwrap(),
-            br"C:\Users\x\login.keychain-db",
-            "a representable path passes through byte-for-byte"
-        );
-
-        // A lone high surrogate: representable in an `OsString`, not in a `String`.
-        let unrepresentable = PathBuf::from(OsString::from_wide(
-            &r"C:\Users\x\"
-                .encode_utf16()
-                .chain(std::iter::once(0xD800))
-                .collect::<Vec<u16>>(),
-        ));
-        assert!(
-            keychain_path_bytes(&unrepresentable).is_err(),
-            "a path this target cannot encode without loss must be REFUSED, never rewritten \
-             into replacement characters that name a different keychain"
-        );
-    }
 
     #[test]
     fn read_args_pin_service_acct_and_keychain() {
@@ -660,6 +550,18 @@ mod tests {
     /// Drives the real `security` CLI end-to-end against a throwaway keychain
     /// (created, used, and deleted here) — never the login keychain. macOS-only:
     /// `/usr/bin/security` is the system under test.
+    ///
+    /// One residual: issue #1695's frozen contributor test
+    /// `a_credential_too_long_for_one_interactive_read_is_stashed_whole` writes a credential of
+    /// over 5000 bytes with no planner check before the write
+    /// (`security_write::test_support::assert_planned_channel`, which the boundary tests in
+    /// `src/stash_formulate_tests.rs` run first). A planner that regressed to sending long
+    /// lines to `-i` would send that credential's line there, where the split stores a
+    /// truncated prefix of the secret in the default keychain (the `≥ 4098` row of ADR-0040
+    /// § Context). A raised `INTERACTIVE_LINE_MAX` would do the same only once the constant
+    /// reaches that line's own length. So a tree whose planner or bound has moved runs this
+    /// module only under a sandboxed `HOME` whose default keychain is a throwaway, never under
+    /// the user's own.
     #[cfg(target_os = "macos")]
     mod real_cli {
         use super::*;
@@ -738,6 +640,37 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_credential_too_long_for_one_interactive_read_is_stashed_whole() {
+            // The shape that broke `capture`: a credential carrying `mcpOAuth` tokens
+            // beside `claudeAiOauth`, too long for one `security -i` read. It was
+            // stashed as a truncated, invalid-JSON prefix and the write exited 1.
+            let (_dir, kc) = fresh_keychain();
+            let stash = RealAccountStash::for_keychain(kc.clone());
+            let service = "Sessiometer/11111111-1111-1111-1111-111111111111";
+            let blob = format!(
+                r#"{{"claudeAiOauth":{{"accessToken":"a\"b\\c"}},"mcpOAuth":{{"t":"{}"}}}}"#,
+                "m".repeat(5000)
+            )
+            .into_bytes();
+            let account = StashedAccount {
+                credential: Credential::new(blob.clone()),
+                oauth_account: OauthAccount::from_object_bytes(
+                    br#"{"accountUuid":"11111111-1111-1111-1111-111111111111"}"#,
+                )
+                .unwrap(),
+            };
+            stash.write(service, &account).await.expect("write stash");
+
+            let got = stash.read(service).await.expect("read stash");
+            assert_eq!(got.credential.expose(), &blob[..]);
+            assert_eq!(
+                got.oauth_account.account_uuid(),
+                "11111111-1111-1111-1111-111111111111"
+            );
+            delete(&kc);
+        }
+
+        #[tokio::test]
         async fn read_reports_incomplete_when_absent() {
             let (_dir, kc) = fresh_keychain();
             let stash = RealAccountStash::for_keychain(kc.clone());
@@ -780,10 +713,11 @@ mod tests {
 
         #[tokio::test]
         async fn write_round_trips_a_credential_with_shell_metacharacters() {
-            // The credential half goes raw through the off-argv `security -i`
-            // path; prove the escaping carries spaces, double quotes, backslashes,
-            // and `$`/backticks/`;`/`|`/`&` byte-exact (issue #39). The oauthAccount
-            // half is pure-ASCII hex, trivially tokenizer-safe.
+            // This short credential's line is one `security -i` read, so it goes raw on stdin,
+            // off argv; prove the escaping carries spaces, double quotes, backslashes, and
+            // `$`/backticks/`;`/`|`/`&` byte-exact (issue #39). A credential whose line is not
+            // one read goes on argv as `-X` hex instead (ADR-0040). The oauthAccount half is
+            // pure-ASCII hex, trivially tokenizer-safe.
             let (_dir, kc) = fresh_keychain();
             let stash = RealAccountStash::for_keychain(kc.clone());
             let service = "Sessiometer/22222222-2222-2222-2222-222222222222";

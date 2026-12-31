@@ -85,11 +85,12 @@ where
     /// POLICY-only ([`swap_command_verdict`]): it bypasses those gates, but it can never manufacture
     /// an outgoing account and never reaches the SAFETY aborts, which live in the swap engine below
     /// — the write goes through the SAME single-writer swap lock (issue #64) the auto-swaps use, so
-    /// a contended lock fails closed ([`SwapRejection::SwapLockBusy`]), and the engine's step-1 read
-    /// aborts on a LOCKED keychain ([`SwapRejection::KeychainLocked`]) even under `force`. The
-    /// single-owner guard is upheld by CONSTRUCTION: the daemon (holding the single-instance lock)
-    /// is the SOLE writer, and this command routes the write THROUGH it rather than spawning a
-    /// second one.
+    /// a contended lock fails closed ([`SwapRejection::SwapLockBusy`]), and the engine aborts on a
+    /// LOCKED keychain ([`SwapRejection::KeychainLocked`]) even under `force`, whether it meets the
+    /// lock at its step-1 read or at its step-2 re-stash (either half) or step-3 canonical write;
+    /// what each leaves written is on [`SwapRejection::KeychainLocked`]. The single-owner guard is
+    /// upheld by CONSTRUCTION: the daemon (holding the single-instance lock) is the SOLE writer,
+    /// and this command routes the write THROUGH it rather than spawning a second one.
     ///
     /// On a completed swap it mirrors [`record_swap`](Self::record_swap): caches active, arms the
     /// post-swap cooldown (#10) so the next poll HOLDS on the operator's choice, primes the
@@ -188,10 +189,17 @@ where
                     let outgoing = self.roster[active_idx].stash();
                     let incoming = self.roster[target_idx].stash();
                     // The SAME lock-wrapped engine (#64) the auto-swaps use: #6 is no-half-swap, so
-                    // an error (a contended lock that fails closed, a locked keychain) leaves the
-                    // canonical item and both stashes coherent — ZERO writes — and becomes a
-                    // redacted rejection. The pre-swap canary (#714) gates it identically to the
-                    // auto-swaps — a canary refusal surfaces as the same redacted rejection
+                    // an error leaves the canonical item and both stashes coherent and becomes a
+                    // redacted rejection. What it leaves written depends on where it is met. A
+                    // contended lock that fails closed, and a locked keychain met at the step-1
+                    // read, write nothing. A lock or a failed write met at the step-3 canonical
+                    // write leaves the step-2 re-stash written and the canonical item untouched,
+                    // as `SwapRejection::KeychainLocked` says, and a lock between the re-stash's two
+                    // halves leaves its credential half rewritten with the outgoing account's fresh
+                    // token, the stash still whole; an error after that write's `security` started
+                    // (`Error::KeychainWriteIo`) claims nothing about the canonical item. The
+                    // pre-swap canary (#714) gates it identically to the auto-swaps — a canary
+                    // refusal surfaces as the same redacted rejection
                     // (`classify_swap_failure` keeps the wire enum closed for old clients), while
                     // `events` carries the durable edge-triggered canary alarm alongside any
                     // `Event::Swap`. `command.force` rides along so the Layer-3 online probe
@@ -264,10 +272,10 @@ where
     /// `store` / `stash` / `claude_json` the swaps use), so the identity read → token read → stash
     /// write run under the SAME single-writer swap lock the auto-swaps use: a contended acquire fails
     /// closed ([`CaptureRejection::SwapLockBusy`]) BEFORE any read, and a LOCKED keychain aborts the
-    /// token read ([`CaptureRejection::KeychainLocked`]) — the same safety aborts `force` can never
-    /// bypass on the swap path. Capture is canonical-READ-ONLY: it never writes the canonical
-    /// keychain item or `~/.claude.json`, only a per-account stash + a roster row, so a mid-write
-    /// crash cannot corrupt the active account or the live session.
+    /// token read or the stash write ([`CaptureRejection::KeychainLocked`]) — the same safety aborts
+    /// `force` can never bypass on the swap path. Capture is canonical-READ-ONLY: it never writes the
+    /// canonical keychain item or `~/.claude.json`, only a per-account stash + a roster row, so a
+    /// mid-write crash cannot corrupt the active account or the live session.
     ///
     /// After the locked stash lands, the new roster is persisted to the wired `config_path` (the
     /// authoritative on-disk `config.toml`, OUTSIDE the lock — a swap never contends on it,

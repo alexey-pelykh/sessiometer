@@ -57,11 +57,16 @@ enum CaptureRejection: String, Equatable, CaseIterable {
     /// first, then captures (the honest scope boundary: capture snapshots the ACTIVE account, it is not a
     /// picker).
     case noActiveAccount = "no-active-account"
-    /// The keychain is LOCKED — a SAFETY abort. ZERO writes.
+    /// The keychain is LOCKED — a SAFETY abort at the token read or at the stash write. No roster row is
+    /// written, and no stash unless the lock lands between the stash's two halves, which can leave the
+    /// credential half written.
     case keychainLocked = "keychain-locked"
     /// The single-writer swap lock (#357) stayed held the whole bounded wait — fail-closed. ZERO writes.
     case swapLockBusy = "swap-lock-busy"
-    /// The capture engine aborted for another reason (an I/O error, a read-back mismatch). ZERO writes.
+    /// The capture engine aborted for another reason (an I/O error, a read-back mismatch). A failure
+    /// between the stash's two halves can leave the credential half written, and a failed roster save after
+    /// the stash leaves an orphan stash (the daemon's `CaptureRejection::Failed`). A stash write that failed
+    /// after its `security` started leaves that half's own item unknown.
     case failed
     /// `config.toml` is absent while durable local state says this Mac HAS been configured (#1441,
     /// design D-1). The daemon refused rather than treat that as a first run and append a one-account

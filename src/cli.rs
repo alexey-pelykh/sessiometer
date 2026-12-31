@@ -5041,13 +5041,14 @@ fn import_passphrase(passphrase_file: Option<PathBuf>, passphrase_stdin: bool) -
 /// policy: an account already present on the target is SKIPPED (left untouched) unless the
 /// effective policy is overwrite — forced by `--overwrite`, else the target's
 /// `[migration].conflict_policy` default (#150; Skip by default). Each credential-carrying account
-/// is restored through the EXISTING keychain stash write (`security -i`, off-argv, #39) and
-/// read-back-verified; a config-only account (from `export --no-secrets`) lands as a roster entry
-/// to be re-authenticated by `login` (#135). Writes serialize under the swap lock (#64); the
-/// roster is saved atomically once, so a partial failure never dangles a half-written roster and
-/// the import is safely re-runnable. Emits ONE redacted audit event (#150) — aggregate per-account
-/// outcome counts only, never a handle/token/email. Any per-account failure exits non-zero after
-/// committing the successes.
+/// is restored through the EXISTING keychain stash write (`security -i` off argv, #39; argv
+/// `-X <hex>` for either half whose line is not one `-i` read, ADR-0040) and read-back-verified; a
+/// config-only account (from `export --no-secrets`) lands as a roster entry to be re-authenticated
+/// by `login` (#135). Writes serialize under the swap lock (#64); the roster is saved atomically
+/// once, so a partial failure never dangles a half-written roster and the import is safely
+/// re-runnable. Emits ONE redacted audit event (#150) — aggregate per-account outcome counts only,
+/// never a handle/token/email. Any per-account failure exits non-zero after committing the
+/// successes.
 ///
 /// Diagnostics name accounts by their non-secret label only — never a token or email; the
 /// passphrase is read through the #147 no-argv paths and never logged.
@@ -5466,11 +5467,14 @@ async fn apply_import<S: AccountStash>(
 /// Restore one account's credential material into its keychain stash and VERIFY the
 /// write landed (issue #149's outcome-integrity requirement).
 ///
-/// Writes both halves through the existing off-argv stash write ([`AccountStash::write`]
-/// → `security -i`, #39), then reads them back and confirms each half hash-matches what
-/// was written. The comparison is over sha256 digests, never the bytes, so nothing secret
-/// is printed or otherwise materialized for the check; a mismatch (a store that did not
-/// persist the bytes, a locked keychain at read-back) is [`Error::MigrationImportVerifyFailed`].
+/// Writes both halves through the existing stash write ([`AccountStash::write`] →
+/// `security -i` off argv, #39, or argv `-X <hex>` for either half whose line is not one
+/// `-i` read, ADR-0040). Claude Code has never saved an imported credential on this host, so
+/// such an argv write has no Claude Code precedent here (ADR-0040 § Consequences → Negative).
+/// It then reads both halves back and confirms each half hash-matches what was written. The
+/// comparison is over sha256 digests, never the bytes, so nothing secret is printed or
+/// otherwise materialized for the check; a mismatch (a store that did not persist the bytes, a
+/// locked keychain at read-back) is [`Error::MigrationImportVerifyFailed`].
 async fn write_and_verify<S: AccountStash>(
     stash: &S,
     service: &str,
@@ -12033,7 +12037,7 @@ spare  22222222-2222\n\
     /// A full export → import round-trip restores every account byte-faithfully: the
     /// encrypted artifact the export writes, once decrypted (#147) and applied, lands
     /// each account's roster entry AND both keychain stash halves byte-identical to the
-    /// source — through the SAME off-argv stash write the daemon uses.
+    /// source — through the SAME stash write the daemon uses.
     #[tokio::test]
     async fn import_round_trips_an_encrypted_export_and_restores_every_account_byte_faithfully() {
         // Export side: gather a two-account payload, encrypt it, serialize (crypto is #147).

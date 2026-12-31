@@ -842,8 +842,10 @@ pub(crate) enum CaptureEventOutcome {
     /// No active account to capture: not logged in to Claude Code (absent / unreadable identity),
     /// or the canonical credential is gone.
     NoActiveAccount,
-    /// The keychain was LOCKED when the daemon went to read the active credential — a SAFETY
-    /// abort; the capture read nothing and wrote nothing (retry when unlocked).
+    /// The keychain was LOCKED when the daemon went to read the active credential or to write its
+    /// stash — a SAFETY abort (retry when unlocked). No roster row was written. A lock at the read
+    /// stored nothing; a lock at the stash write stored nothing unless it landed between the
+    /// stash's two halves, which can leave the credential half written.
     KeychainLocked,
     /// The single-writer swap lock (#64) stayed held the whole bounded wait — fail-closed, ZERO
     /// work (no read, no stash, no roster write).

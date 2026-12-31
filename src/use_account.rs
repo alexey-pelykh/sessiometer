@@ -28,10 +28,13 @@
 //! already-active — a re-write is then allowed) and still WARNS (warn-and-proceed,
 //! no prompt) when forcing onto a weekly-exhausted or quarantined target. It NEVER
 //! bypasses any SAFETY behavior: a locked keychain still aborts with the locked
-//! exit code and ZERO writes (the swap engine reads the canonical item first); the
-//! swap stays on the `apple-tool:` CLI path; write-ordering and the atomic,
-//! field-preserving `~/.claude.json` co-write are preserved; and output redaction
-//! (#15) holds on every channel (all output is sourced from non-secret handles).
+//! exit code (met at the swap engine's step-1 read of the canonical item, with
+//! ZERO writes; met at its step-2 re-stash or step-3 canonical write, with the
+//! canonical item untouched — ADR-0040; met between the re-stash's two halves, with
+//! its credential half rewritten and the stash still whole); the swap stays on the
+//! `apple-tool:` CLI path; write-ordering and the atomic, field-preserving
+//! `~/.claude.json` co-write are preserved; and output redaction (#15) holds on
+//! every channel (all output is sourced from non-secret handles).
 //!
 //! ## Adopt-target recovery (issue #212)
 //!
@@ -917,9 +920,10 @@ where
         // into a split state. FAIL-CLOSED — a contended lock that never frees within the
         // bounded wait aborts with `SwapLockBusy` (exit `4`, ZERO writes), never a torn
         // write. Inside, the engine's own discipline still holds: canonical write FIRST
-        // (a locked keychain aborts here with ZERO writes — the always-enforced safety,
-        // even with `--force`), then the atomic, field-preserving `~/.claude.json`
-        // co-write.
+        // (a locked keychain aborts the swap — the always-enforced safety, even with
+        // `--force` — with ZERO writes at the step-1 read, and with the canonical item
+        // untouched at the step-2 re-stash or step-3 write), then the atomic,
+        // field-preserving `~/.claude.json` co-write.
         swap::swap_locked(
             Some((seams.lock_path, swap::SWAP_LOCK_MAX_WAIT)),
             seams.store,
@@ -1311,11 +1315,16 @@ fn swap_rejection_error(reason: SwapRejection, query: &str) -> Error {
         },
         SwapRejection::Cooldown => Error::UseCooldownActive,
         SwapRejection::NoActiveAccount => Error::ActiveAccountUnresolved,
-        // `op: "read"` (NOT "write") to match the standalone path byte-for-byte: the locked-keychain
-        // abort is the swap engine's step-1 READ (`keychain.rs` read → `Error::KeychainLocked { op:
-        // "read" }`), and it aborts BEFORE any write — so "…during read" is both accurate (nothing
-        // was written) and identical to the message the daemon-down path prints for this condition.
-        SwapRejection::KeychainLocked => Error::KeychainLocked { op: "read" },
+        // `op: "swap"`, because the wire reason carries no step. The swap engine meets a locked
+        // keychain at its step-1 READ, before any write, or at a step-2 re-stash or step-3
+        // canonical write: a write exit of 36 or 152 is `Error::KeychainLocked` too
+        // (`security_write::is_locked_keychain_exit`, ADR-0040). A step-3 lock leaves the step-2
+        // re-stash written and the canonical item untouched, and a lock between the step-2
+        // re-stash's two halves leaves its credential half rewritten with the outgoing account's
+        // fresh token, the stash still whole. "…during swap" holds for all three steps, where
+        // "…during read" would misname a write-time lock. The daemon-down path names its own step
+        // (`read`, `stash read`, `stash write` or `write`).
+        SwapRejection::KeychainLocked => Error::KeychainLocked { op: "swap" },
         SwapRejection::SwapLockBusy => Error::SwapLockBusy,
         SwapRejection::Failed => Error::DaemonSwapFailed,
     }
@@ -6985,6 +6994,147 @@ mod tests {
             healed.account_uuid(),
             "u-B",
             "the cleared display was healed to the incoming account"
+        );
+    }
+
+    /// A daemon-routed swap rejected as [`SwapRejection::KeychainLocked`] maps to the same
+    /// typed error the standalone path raises for a lock, naming the swap as its step.
+    #[test]
+    fn a_keychain_locked_swap_rejection_is_keychain_locked_for_the_swap() {
+        assert!(matches!(
+            swap_rejection_error(SwapRejection::KeychainLocked, "spare"),
+            Error::KeychainLocked { op: "swap" }
+        ));
+    }
+
+    /// The active canonical drifted from work's stashed token (an in-place refresh), so a
+    /// step-2 re-stash that lands is visible as work's stash taking the drifted token.
+    const DRIFTED_A: &[u8] = br#"{"claudeAiOauth":{"accessToken":"sk-ant-oat-A-REFRESHED","refreshToken":"sk-ant-ort-RT","expiresAt":1700000000000}}"#;
+
+    /// work (`u-A`) active on [`DRIFTED_A`], both accounts stashed on their older tokens.
+    async fn drifted_store_and_stash() -> (FakeCredentialStore, FakeAccountStash) {
+        let store = FakeCredentialStore::empty();
+        store.write(&cred(DRIFTED_A)).await.unwrap();
+        let stash = FakeAccountStash::empty();
+        stash
+            .write("Sessiometer/u-A", &stashed(b"A-token", "u-A"))
+            .await
+            .unwrap();
+        stash
+            .write("Sessiometer/u-B", &stashed(b"B-token", "u-B"))
+            .await
+            .unwrap();
+        (store, stash)
+    }
+
+    /// A lock met at the swap engine's step-3 canonical write (ADR-0040): the swap aborts
+    /// with the locked exit code and the `keychain-locked` ack, the canonical item is
+    /// untouched, `~/.claude.json` still shows work, and the step-2 re-stash stays written,
+    /// as `SwapRejection::KeychainLocked`'s doc says.
+    #[tokio::test]
+    async fn a_lock_at_the_step_3_canonical_write_leaves_the_re_stash_written_and_the_canonical_untouched(
+    ) {
+        let (store, stash) = drifted_store_and_stash().await;
+        store.set_write_locked(true);
+        let (_json_dir, json) = claude_json_for("u-A");
+        let (result, log) = run_use_over(
+            &store,
+            &stash,
+            &json,
+            "spare",
+            false,
+            Probe::Live { weekly: 0.10 },
+        )
+        .await;
+        let err = result.expect_err("a write-time lock must abort the swap");
+        assert!(
+            matches!(err, Error::KeychainLocked { op: "write" }),
+            "got {err:?}"
+        );
+        assert_eq!(err.exit_code(), 4, "the locked exit code");
+        assert_eq!(
+            crate::daemon::classify_swap_failure(&err),
+            SwapRejection::KeychainLocked,
+            "the daemon acks it as keychain-locked"
+        );
+        assert!(!log.contains("event=swap "), "no swap logged: {log}");
+        store.set_write_locked(false);
+        assert_eq!(
+            canonical(&store).await,
+            DRIFTED_A,
+            "the canonical is untouched"
+        );
+        assert_eq!(
+            stash
+                .read("Sessiometer/u-A")
+                .await
+                .unwrap()
+                .credential
+                .expose(),
+            DRIFTED_A,
+            "the step-2 re-stash stays written"
+        );
+        assert_eq!(
+            stash
+                .read("Sessiometer/u-B")
+                .await
+                .unwrap()
+                .credential
+                .expose(),
+            b"B-token",
+            "the incoming stash is untouched"
+        );
+        let shown = std::fs::read_to_string(&json).unwrap();
+        assert!(
+            shown.contains(r#""accountUuid":"u-A""#),
+            "the display still shows work: {shown}"
+        );
+    }
+
+    /// A lock met at the swap engine's step-2 re-stash: the swap aborts with the locked exit
+    /// code and the `keychain-locked` ack, and neither the canonical item nor either stash
+    /// changes.
+    #[tokio::test]
+    async fn a_lock_at_the_step_2_re_stash_leaves_the_stash_and_the_canonical_untouched() {
+        let (store, stash) = drifted_store_and_stash().await;
+        stash.set_write_lock(crate::stash::FakeStashWriteLock::AtCredentialHalf);
+        let (_json_dir, json) = claude_json_for("u-A");
+        let (result, log) = run_use_over(
+            &store,
+            &stash,
+            &json,
+            "spare",
+            false,
+            Probe::Live { weekly: 0.10 },
+        )
+        .await;
+        let err = result.expect_err("a write-time lock must abort the swap");
+        assert!(
+            matches!(err, Error::KeychainLocked { op: "stash write" }),
+            "got {err:?}"
+        );
+        assert_eq!(err.exit_code(), 4, "the locked exit code");
+        assert_eq!(
+            crate::daemon::classify_swap_failure(&err),
+            SwapRejection::KeychainLocked,
+            "the daemon acks it as keychain-locked"
+        );
+        assert!(!log.contains("event=swap "), "no swap logged: {log}");
+        stash.set_write_lock(crate::stash::FakeStashWriteLock::Open);
+        assert_eq!(
+            canonical(&store).await,
+            DRIFTED_A,
+            "the canonical is untouched"
+        );
+        assert_eq!(
+            stash
+                .read("Sessiometer/u-A")
+                .await
+                .unwrap()
+                .credential
+                .expose(),
+            b"A-token",
+            "the re-stash did not land"
         );
     }
 

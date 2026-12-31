@@ -218,6 +218,11 @@ paths exercised during a swap — `keychain::RealCredentialStore::write` (the ca
 `stash::…add_item` (the two stash halves) — feed the command on stdin. A swap performs three such
 writes; all three are now off-argv.
 
+Through 2026-11-12 "a full command writes correctly" and "all three are now off-argv" held only for
+a line of at most 4095 bytes, which nobody measured here: a longer line is split and stores a
+truncated secret. Since #1695 a write whose line is not one well-formed read goes on argv as
+`-X <hex>` instead — see § Issue #1695 and ADR-0040.
+
 ## Escaping — double-quote, backslash-escape `\` and `"`
 
 The interactive tokenizer is **not a shell**: inside `"…"`, whitespace and `$`, backticks, `;`,
@@ -230,13 +235,16 @@ round-trip tests in both modules.
 ## Exit-code contract — preserved
 
 `security -i` propagates the inner command's exit status **unchanged** — the load-bearing property
-here. Observed interactive-vs-direct, byte-for-byte: not-found `44 == 44`; a usage/parse error
-`2 == 2`; a locked-keychain write surfaced the same raw exit either way (`152` in this probe
-context). The specific locked-write code is immaterial to #39: `finish_write` / `keychain_error` /
-`stash_error` are untouched, so whatever code `security` returns maps exactly as it did on the old
-argv path. (The `36 → KeychainLocked` mapping and the broader daemon lock-handling remain #13's
-scope — see the H0 row above for why a lock can surface differently by context.) The move to stdin
-changes the input channel, not the status.
+here. (It reports the status of the **last** command it ran. For a line split at 4096–4097 bytes
+that is an empty fragment's exit 0, which masks the real command's failure — § Issue #1695.)
+Observed interactive-vs-direct, byte-for-byte: not-found `44 == 44`; a usage/parse error `2 == 2`; a
+locked-keychain write surfaced the same raw exit either way (`152` in this probe context). The
+specific locked-write code is immaterial to #39: `finish_write` / `keychain_error` / `stash_error`
+are untouched, so whatever code `security` returns maps exactly as it did on the old argv path. (The
+`36 → KeychainLocked` mapping and the broader daemon lock-handling remain #13's scope — see the H0
+row above for why a lock can surface differently by context.) The move to stdin changes the input
+channel, not the status. (Since #1695, `152` maps to `KeychainLocked` beside `36`: § Issue #1695
+measured it as the locked-keychain write exit on both channels.)
 
 ## Identity / partition list — unchanged
 
@@ -265,9 +273,21 @@ path is rejected). Not adopted.
   break the command. Real payloads never do (single-line OAuth JSON; the stash `oauthAccount` half
   is pure-ASCII hex), and the failure is **loud, not silent** — the command exits non-zero, so the
   write is reported failed rather than writing a truncated item. Guarded by a `debug_assert!`.
+
+  Through 2026-11-12 this entry read as above. That was **wrong when written, not drift**: a split
+  line is not a clean failure. The first fragment runs as a command of its own and, when the cut
+  falls inside the quoted secret, stores a truncated secret, in the default keychain when the
+  pinned path was cut off. For an embedded newline the leftover fragment then exits non-zero. A
+  line over 4095 bytes is split the same way, but its exit depends on its length: from 4098 bytes
+  on, the leftover fragment exits non-zero; at 4096 and 4097 bytes the leftover fragment is empty
+  and exits 0, which masks the first fragment's status (§ Issue #1695). The `debug_assert!` is
+  compiled out of a release build. Measured and corrected under issue #1695, which now routes any
+  line that is not one well-formed read to argv `-X <hex>` (§ Issue #1695; ADR-0040).
 - **Kernel pipe buffer**: the blob transits a pipe to the child. That is process-private (unlike
   world-readable argv) and inherent to any off-argv hand-off; the in-process heap copy of the
-  escaped command is `Zeroizing` (wiped on drop).
+  escaped command is `Zeroizing` (wiped on drop). ("World-readable argv", qualified under #1695:
+  the kernel denies `KERN_PROCARGS2` across uids, but setuid-root `/bin/ps` reads every user's
+  full command line anyway, so another local user can read argv.)
 
 CC 2.1.181 · macOS 26.5.1 / 25F80 · sessiometer #39.
 
@@ -2767,3 +2787,143 @@ CC release whose gate, builder, resolver or API client code moved. A drift canar
 precedence is outside this issue's ratified scope.
 
 CC 2.1.294 · macOS 27.0.1 / 26A434 · sessiometer #1535, #1625.
+
+---
+
+# Issue #1695 — a keychain write past one `security -i` read goes on argv as `-X <hex>`
+
+Recorded on macOS 26 (Darwin 25.6) by the reporter of #1695 with Claude Code 2.1.318, and on
+macOS 27.0.1 (Darwin 27.0.0) by the council on PR #1696, 2026-11-11 and 2026-11-12, against
+`/usr/bin/security` on throwaway keychains. One later reading, a locked write at an unlocked
+console (§ The argv form), was taken on macOS 27 by verify run 6 of PR #1696 on 2026-12-30; that
+run's record states neither the point release nor the Darwin version. The decision is ADR-0040,
+which amends ADR-0002; the code is `src/security_write.rs`.
+
+## The limit — one `fgets` into a 4096-byte buffer
+
+`security -i` reads each command with one `fgets` into a 4096-byte buffer, one byte of it the
+terminating NUL. A line longer than 4095 bytes, its trailing `\n` included, is split: the first
+4095 bytes run as one command, the rest as a second.
+
+| line length, `\n` included | macOS 26 (Darwin 25.6), #1695 | macOS 27.0.1 (Darwin 27.0.0), the council |
+|---|---|---|
+| ≤ 4095 | stored whole, exit 0 | one read; the command's own status (a failing `find-generic-password` exited 44, a failing `show-keychain-info` 50) |
+| 4096–4097 | stored whole, exit 0 — but only because the tokenizer tolerates the unterminated quote the split leaves | split; exit 0 from the empty second fragment (44 → 0, 50 → 0) |
+| ≥ 4098 | prefix stored, exit 1 | split, exit 1, `security: unknown command …`; at 4098 bytes the whole secret was stored in the default keychain, the pinned path cut by its last byte; a prefix where the cut falls inside the secret |
+
+On macOS 27.0.1, under a sandboxed `HOME` whose default keychain was a throwaway, the unfixed `-i`
+write at L=4098 printed `-i exit=1 stderr='security: unknown command "b""\nb": returned 1'
+stored_in_pinned_kc=None stored_in_FAKE_default=3941`: nothing in the pinned keychain, and the
+whole 3941-byte secret in the default one. The leftover fragment `b"` is the keychain path's last
+byte (the `b` of `.keychain-db`) and the closing quote, so the first fragment carried the whole
+`-w` value and a keychain path one byte short. That path named no existing keychain, and the
+write landed in the default keychain: one measured instance. A prefix is stored where the cut
+falls inside the secret: #1695's reporter found three of four `Sessiometer/<uuid>` `credential`
+stashes holding exactly 3729 bytes of invalid JSON. A line of 8200 bytes splits twice
+(`unknown_cmd=2`).
+
+## Exit masking — why the bound is 4095, not 4097
+
+`security -i` exits with the status of the **last** command it ran. At 4096 and 4097 bytes the
+second fragment is empty and exits 0, so it hides the first fragment's failure: the same failing
+`show-keychain-info` exited 50 at 4095 bytes and 0 at 4096 and at 4097. A failed write at those
+lengths would read as a success, so #1695's "4096–4097 stored whole, exit 0" row is not reliable
+either.
+
+## No continuation, no other off-argv channel
+
+- Backslash-newline does not continue a `-i` line: `security: unknown command "X""`, exit 1.
+- `add-generic-password -h` lists `-w`, `-p` and `-X` only. None of `security`'s subcommands
+  reads a generic-password value from a file or stdin; `import -h` lists only
+  `pub|priv|session|cert|agg`; `security` reads no value from the environment.
+- `-w` with no value prompts through `getpass`, which keeps `_PASSWORD_LEN` (128) bytes
+  (`man 3 getpass`; `pwd.h`) and cannot target a named keychain.
+- A value-taking flag whose value is missing takes the next argument:
+  `add-generic-password -a acctA -s svcA -w <throwaway.keychain-db>` exited 0 and stored the item
+  in `login.keychain-db` with the keychain path as its password (`find` in the throwaway: 44). So
+  `-w` and `-p` never go on argv; `-X` always carries its hex.
+
+## The argv form
+
+`/usr/bin/security add-generic-password -U -s <service> -a <acct> -X <hex> <keychain>`, stdin
+null. `-X` read back byte-exact at 5,096, 6,044, 8,337 and 200,000 bytes. On a scratch keychain an
+`-i` write followed by an argv `-X -U` overwrite (payload 5096 bytes, hex 10192 chars) exited 0,
+left the ACL entries identical and read back byte-exact. Past `ARG_MAX` (`getconf ARG_MAX` →
+1048576) the spawn fails with `E2BIG` before anything is written.
+
+A write to a locked, password-protected throwaway keychain exited at once where no unlock prompt
+was raised, on both channels (the kind of session is not recorded): `security: SecKeychainItemModifyContent: Unable to obtain authorization for this
+operation.` `argv_write_exit=152`; `add-generic-password: returned -60008` `interactive_exit=152`
+(macOS 27, Darwin 27.0.0, 2026-11-12). `152` maps to `KeychainLocked` beside `36`. At an unlocked
+console `security` may raise the unlock prompt and wait instead: on 2026-12-30, with
+`IOConsoleLocked: False`, a locked write bounded at 6 s blocked for the whole bound (macOS 27, the
+point release and the Darwin version not recorded; verify run 6 of PR #1696, with a user at the
+console).
+
+## Who can read the argv
+
+| Actor | Reads the hex on argv? | Already has the secret? | Added exposure |
+|---|---|---|---|
+| Same-uid process | Yes (`KERN_PROCARGS2` for its own uid) | Yes: `apple-tool:` lets a same-uid `/usr/bin/security find-generic-password -w` read the item silently | None |
+| Another local non-root user | The kernel denies `KERN_PROCARGS2` across uids (`errno=22`), but setuid-root `/bin/ps` (`-rwsr-xr-x root wheel`) shows full command lines, a 10,192-char argument included (`ps -ww`, no width cap) | No | Real |
+| Root / admin | Yes | Yes, while the keychain is unlocked. A write that waits on an unlock prompt runs while the keychain is locked, but root can replace sessiometer's own binary, which SIP does not protect, and take every credential it handles that way (reasoned, not probed) | Negligible |
+| Endpoint Security / EDR (`es_exec_arg`) | Yes: every exec argument | No; retained in third-party telemetry | Real on managed Macs |
+| BSD process accounting | No (`ac_comm[10]` only) | — | None |
+| Unified log | No marker hex in 21 writes, read as non-root | — | None observed |
+
+An `-X` write lived 20.6–371.6 ms (mean 77 ms); one naive `ps` poller (92 polls in about 12 s)
+caught 1 of 20 writes.
+
+## What Claude Code 2.1.318 does for the same item
+
+Decoded from the stock 2.1.318 binary (not the 2.1.181 decode recorded under § Issue #101),
+with `var S=2000,z=4032,…` nearby:
+
+```js
+if(s.length<=z)u=await $_("security",["-i"],…);else t(`Keychain payload (${n.length}B JSON) exceeds security -i stdin limit; using argv`,…),u=await $_("security",["add-generic-password","-U","-a",o,"-s",a,"-X",i],…)
+```
+
+Its `-i` line carries the secret as hex (`` add-generic-password -U -a "${o}" -s "${a}" -X
+"${i}" ``), so it switches to argv at roughly 2 KB of JSON, below sessiometer's roughly 3.9 KB.
+Every over-length credential that Claude Code itself saved on this host, and that sessiometer
+then sends to argv here, has already been on argv on this host through Claude Code's own saves.
+`sessiometer import` is the exception: it writes credentials from a migration artifact into the
+stash, Claude Code has never saved them on the importing host, and so that argv write is their
+first exposure there. The parity also covers length only: a short credential carrying a
+newline or a NUL goes to argv in sessiometer and stays on stdin in Claude Code, whose test is
+length-only.
+
+## Mitigations considered
+
+Refuse with a typed error; split the stash across several items; Security.framework via FFI;
+osascript/JXA by proxy; the `-w` prompt form; shrinking the line; an opt-in config flag; asking
+Claude Code upstream. Each is weighed in ADR-0040 § Alternatives considered. Kept: argv `-X <hex>`
+for any line that is not one well-formed read (≤ 4095 bytes, one trailing `\n`, no NUL), chosen
+from the composed line before any process starts, never as a retry.
+
+Re-measure on a macOS major-version bump. The real-CLI tests at exactly 4095 bytes that #1696
+added (`*_never_appears_in_the_process_argv_at_a_4095_byte_line`, the seed and stash round trips,
+`the_canonical_write_starts_its_planned_runner_on_both_sides_of_the_interactive_line_limit`, and
+`write_generic_password_runs_the_runner_its_channel_decision_names`) each run
+`assert_the_host_reads_a_4095_byte_interactive_line_whole` before they write, so they fail on any
+shrink of the limit. The contributor's canonical round trip,
+`write_round_trips_a_blob_on_both_sides_of_the_interactive_line_limit`, runs no such check and
+catches only a shrink of three bytes or more. A shrink of one or two bytes leaves an empty second
+fragment, which exits 0, so a 4095-byte write still stores whole and that round trip passes over
+it; `a_failing_command_on_a_4095_byte_interactive_line_keeps_its_own_exit` also catches that case,
+with a read-only `show-keychain-info` that fails on a 4095-byte line and must keep its non-zero
+exit. The same test detects the first event of ADR-0040's retirement trigger, a `security` with a
+larger line buffer, which retires the length half only: its 4096-byte half asserts that the
+failing line exits 0, masked by the empty second fragment, so a `security` that reads a 4096-byte
+line whole fails it. On that failure, re-measure the bound and move it, and in the same change
+move the detector and every pin sized from the literal 4095 or 4096 to the new bound: the
+literal-sized tests in `src/security_write.rs`, `src/security_write_formulate_tests.rs`
+(`the_interactive_line_bound_is_the_measured_4095_bytes` among them) and
+`src/security_write_test_support.rs`, and the literal 4095 in the caller formulate modules
+(`planned_channel` in `src/keychain_formulate_tests.rs`, and the round-trip legs there and in
+`src/stash_formulate_tests.rs`). A raised constant fails the pin on its value and every pin that
+expects a 4096-byte line on argv, and the detector keeps failing on that `security`, so none of
+those failures is a regression to fix on its own. The formulate modules' docs allow the edit,
+because the rule they pin changes. A line with an interior `\n` or a NUL stays on argv either way.
+
+Claude Code 2.1.318 · macOS 26 / Darwin 25.6, macOS 27.0.1 / Darwin 27.0.0, and macOS 27 (point release not recorded; verify run 6, 2026-12-30) · sessiometer #1695, #1696.

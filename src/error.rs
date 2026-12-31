@@ -235,10 +235,63 @@ pub(crate) enum Error {
     )]
     CredentialAmbiguous { count: usize },
 
-    /// The keychain is locked: `security` exited 36 (`errSecInteractionNotAllowed`)
-    /// during `{op}`. Detection only — wait/backoff handling lives in #13.
-    #[error("keychain is locked (security exit 36) during {op}")]
+    /// The keychain is locked: `security` exited 36 or 152 during `{op}`. The set is held
+    /// once, by [`crate::security_write::is_locked_keychain_exit`], which also records what
+    /// each code means and where 152 was measured (ADR-0040). Detection only —
+    /// wait/backoff handling lives in #13.
+    #[error("keychain is locked (security exit 36 or 152) during {op}")]
     KeychainLocked { op: &'static str },
+
+    /// A keychain write was refused before any `security` process started, because the
+    /// keychain path it named is empty or relative (issue #1695, ADR-0040). The path is the
+    /// last argument of the write: an empty one would send it to the default keychain, and
+    /// `security` does not resolve a relative one against the working directory. Carries the
+    /// path, never secret material.
+    ///
+    /// In production the path is the login keychain under the home directory read from the
+    /// password database (`crate::paths::login_keychain`), and that read already refuses an
+    /// empty home, so this fires on a relative home directory there. No setting names the
+    /// keychain, so the message points at that entry rather than asking for a path.
+    #[error(
+        "keychain write refused: the keychain path {0:?} is empty or relative, so it would \
+         not name the keychain meant; it is built from your home directory in the password \
+         database, and that entry is not an absolute path"
+    )]
+    KeychainPathNotAbsolute(PathBuf),
+
+    /// A keychain write was refused by the system before `security` started, because the
+    /// argv write's command line is longer than `ARG_MAX`: the spawn failed with `E2BIG`
+    /// (issue #1695, ADR-0040). This is the argv channel's fail-closed path for an absurdly
+    /// large secret. Nothing was written. Carries no secret material.
+    #[error(
+        "keychain write refused by the system: the secret is too long for a `security` \
+         command line (E2BIG, past ARG_MAX); nothing was written"
+    )]
+    KeychainWriteTooLong,
+
+    /// A keychain write could not start its `security` process, on either channel, for a
+    /// reason other than [`KeychainWriteTooLong`](Self::KeychainWriteTooLong) (issue #1695).
+    /// Nothing was written. Carries the spawn's OS error, never secret material: the secret
+    /// is in the arguments or on stdin, neither of which the error holds.
+    #[error("keychain write could not start `security`: {0}")]
+    KeychainWriteSpawn(#[source] std::io::Error),
+
+    /// A keychain write started its `security` process, but a step after the start failed
+    /// (issue #1695): feeding `security -i` its command line, or collecting the exit status
+    /// on either channel. `op` names the step. The process may have run the write, so this
+    /// claims nothing about the item. Carries the OS error, never secret material: the
+    /// secret is in the arguments or on stdin, neither of which the error holds.
+    #[error(
+        "keychain write started `security`, but could not {op}: {source}; the write may or \
+         may not have landed, so check the item before relying on it (after a `use`, \
+         `sessiometer status` shows which account is active once the daemon is running; \
+         start it with `sessiometer run`)"
+    )]
+    KeychainWriteIo {
+        op: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
 
     /// A `security` CLI keychain operation failed for another reason. `op` is the
     /// operation (`"resolve"` / `"read"` / `"write"`) and `code` is the exit
@@ -940,9 +993,14 @@ pub(crate) enum Error {
     /// signal): a wrong-identity re-stash guard (#211), an absent stash, an I/O
     /// error, or a canary refusal ([`Error::CanaryDrift`],
     /// [`Error::CanaryUnparseableCanonical`], [`Error::CanaryProbeNotLive`]). The
-    /// daemon aborted with ZERO writes. A generic exit `1`, like its sibling engine
-    /// aborts. Secret-free: the daemon's ack is redacted to a machine reason code,
-    /// never a token or email (issue #15).
+    /// wrong-identity guard refuses before any write. A failure after the engine's
+    /// step-2 re-stash of the outgoing account, or between that stash's two halves,
+    /// can leave that earlier write in place. A write that failed after its
+    /// `security` started ([`Error::KeychainWriteIo`]) leaves that write's own item
+    /// unknown, so a step-3 canonical write that failed that way may already hold the
+    /// incoming credential. A generic exit `1`, like its sibling engine aborts.
+    /// Secret-free: the daemon's ack is redacted to a machine reason code, never a
+    /// token or email (issue #15).
     //
     // The message names the event LOG beside `status`, and does not promise a retry will
     // help. Since issue #736 not every cause of this rejection has a `status` surface: the
@@ -953,8 +1011,10 @@ pub(crate) enum Error {
     // per-cause — the wire enum stays closed (`classify_swap_failure`), so this message
     // cannot know which one it is.
     #[error(
-        "the daemon could not complete the swap (it made no changes); check `sessiometer status` \
-         and the daemon's log at ~/Library/Logs/sessiometer/sessiometer.log for the reason"
+        "the daemon could not complete the swap (a step before the failure, such as re-stashing \
+         the outgoing account, may already have been written, and a keychain write that failed \
+         after it started may or may not have landed); check `sessiometer status` and the \
+         daemon's log at ~/Library/Logs/sessiometer/sessiometer.log for the reason"
     )]
     DaemonSwapFailed,
 
@@ -1223,8 +1283,10 @@ impl Error {
             Error::AlreadyRunning => 3,
             // A locked keychain, a contended swap lock (issue #64) AND a contended
             // usage-store lock (issue #188) share exit `4`: all are the "could not
-            // write safely right now, retry shortly" class — each aborted with ZERO
-            // writes rather than tear state.
+            // write safely right now, retry shortly" class — each aborts rather than
+            // tear state. The lock waits abort with ZERO writes; a locked keychain
+            // does too when met at a read, but met at a write (ADR-0040) it can
+            // leave an earlier step's write in place, never a torn item.
             Error::KeychainLocked { .. }
             | Error::SwapLockBusy
             | Error::UsageStoreBusy
@@ -1311,6 +1373,31 @@ pub(crate) mod tests {
         // match their `reliability` counterparts rather than entering the swap/lock taxonomy.
         assert_eq!(Error::LogSinceInvalid("7x".to_owned()).exit_code(), 1);
         assert_eq!(Error::LogSerialize("boom").exit_code(), 1);
+        // The keychain-write refusals and failures of issue #1695 (ADR-0040) reach the generic
+        // arm the same way. None is the locked keychain's retry-shortly class (`4`). A path
+        // that is not absolute and a secret past `ARG_MAX` fail again on a retry. A `security`
+        // that would not start, or failed after it started, has a cause nothing here
+        // classifies (some persist, some pass), and after a start the item's state is
+        // unknown, so neither earns exit `4`'s "retry shortly" promise.
+        assert_eq!(
+            Error::KeychainPathNotAbsolute(std::path::PathBuf::from("login.keychain-db"))
+                .exit_code(),
+            1
+        );
+        assert_eq!(Error::KeychainWriteTooLong.exit_code(), 1);
+        assert_eq!(
+            Error::KeychainWriteSpawn(std::io::Error::from(std::io::ErrorKind::NotFound))
+                .exit_code(),
+            1
+        );
+        assert_eq!(
+            Error::KeychainWriteIo {
+                op: "collect the `security` exit status",
+                source: std::io::Error::from(std::io::ErrorKind::BrokenPipe),
+            }
+            .exit_code(),
+            1
+        );
     }
 
     #[test]
@@ -1364,8 +1451,9 @@ pub(crate) mod tests {
     #[test]
     fn a_contended_swap_lock_shares_the_locked_keychain_exit_code() {
         // Issue #64: a fail-closed swap-lock abort joins the locked keychain in
-        // exit `4` — both are the "could not write safely now, ZERO writes, retry
-        // shortly" class, distinct from a generic failure (`1`).
+        // exit `4` — both are the "could not write safely now, retry shortly"
+        // class (the lock wait with ZERO writes), distinct from a generic
+        // failure (`1`).
         assert_eq!(Error::SwapLockBusy.exit_code(), 4);
         assert_eq!(
             Error::SwapLockBusy.exit_code(),
@@ -1376,8 +1464,10 @@ pub(crate) mod tests {
     #[test]
     fn a_busy_usage_store_shares_the_retry_shortly_exit_code() {
         // Issue #188: a fail-closed usage-store-lock abort joins the locked keychain
-        // and the swap lock in exit `4` — the "could not write safely now, ZERO
-        // writes, retry shortly" class, distinct from a generic failure (`1`).
+        // and the swap lock in exit `4` — the "could not write safely now, retry
+        // shortly" class, distinct from a generic failure (`1`). The two lock waits
+        // abort with ZERO writes; a locked keychain does too when met at a read, but
+        // met at a write it can leave an earlier write of the same operation in place.
         assert_eq!(Error::UsageStoreBusy.exit_code(), 4);
         assert_eq!(
             Error::UsageStoreBusy.exit_code(),
@@ -2364,7 +2454,7 @@ pub(crate) mod tests {
         // message below can say which one this is rather than leaving the reader to guess.
         assert_eq!(
             prose.len(),
-            92,
+            96,
             "the `#[error(...)]` count moved, and a variant having been ADDED OR REMOVED is the \
              EXPECTED cause: `error_prose_of`'s self-consistency check ran first and found that \
              every `#[error(` in the source started an attribute it parsed, which rules out the \

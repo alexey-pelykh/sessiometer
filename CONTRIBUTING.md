@@ -145,7 +145,16 @@ Two disciplines both calls share, and any new external call should follow:
    security-sensitive call.
 2. **Secrets on stdin, never argv** — the bearer token / secret never appears in
    this process's command line (`curl --config -`; `security -i`), so it cannot leak
-   via `ps` or process listings.
+   via `ps` or process listings. There is **one** recorded exception: a keychain write
+   whose `security -i` command line is not one well-formed read (over 4095 bytes
+   including its newline, or carrying an interior newline or a NUL) goes on argv as
+   `add-generic-password -U … -X <hex> <keychain>`, because `security -i` splits a
+   longer line and stores a truncated secret, and `/usr/bin/security` offers no other
+   off-argv channel for it
+   ([ADR-0040](docs/adr/0040-keychain-write-past-security-i-line-limit-goes-on-argv.md);
+   the one channel decision lives in `src/security_write.rs`). There is **no** `curl`
+   exception: `curl --config -` has no such line limit, so the token always goes on
+   stdin.
 
 ## When a crate is warranted
 

@@ -277,9 +277,12 @@ Scenario: a half stash is deleted like a whole one
     And the keychain holds u-A's stash, and u-Z with its credential item only, older than W
    When a deleting run is made
    Then u-Z is deleted
-    # A write that fails between its two items leaves a half stash. The in-memory fake keeps a whole
-    # entry per service (`FakeAccountStash` at src/stash.rs:424), so it cannot hold a half today;
-    # AC Fakes allows the addition. Covers AC Deletion (a half stash).
+    # A write that fails between its two items leaves a half stash. The in-memory fake
+    # (`FakeAccountStash` in src/stash.rs) already holds one: after
+    # `set_write_lock(FakeStashWriteLock::AtOauthAccountHalf)`, a write for a service never stashed
+    # before stores only its credential half and fails, `read` then returns `StashIncomplete`,
+    # `holds_credential_half` reports the half, and `delete` clears it. Covers AC Deletion (a half
+    # stash).
 
 Scenario: an item that vanished before its delete is not an error
   Given a deleting run has selected u-Y and u-Z
