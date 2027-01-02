@@ -540,3 +540,141 @@ mod injected_faults {
         );
     }
 }
+
+// --- issue #747: the one-read bound is asserted at the `-i` runner itself -------------
+//
+// Written by a separate test author before the change it grades was built (issue #747,
+// decision issuecomment-8255810284, item 3). Edit it only when that decision or the rule
+// it pins changes (ADR-0040 § Retirement trigger), never to make a build pass.
+
+/// [`run_interactive_write`] asserts, in a debug build, that its line is one
+/// `security -i` read ([`is_one_interactive_read`]), before anything else it does. Its only
+/// production caller routes through [`plan_write`], so the assert exists for a future
+/// caller that skips the planner. The fault seam is armed throughout, so no case starts a
+/// `security` process. macOS-only, like the seam, and debug-only, like the assert.
+#[cfg(all(target_os = "macos", debug_assertions))]
+mod interactive_runner_bound {
+    use super::*;
+
+    /// A marker inside every line that breaks the bound. The assert's message must format
+    /// no part of `line`, which holds the secret. So the marker never reaches the panic in
+    /// any rendering. That covers text, the `{:?}` list of decimal bytes, and hex.
+    const MARKER: &[u8] = b"MARKER-747-NOT-IN-THE-PANIC";
+
+    /// The one message the assert may raise for `line`: its length, and no byte of it.
+    /// The test compares the whole panic text against it, rather than searching the text
+    /// for the marker. That catches a message that formats the line in a rendering no
+    /// search names.
+    fn expected_message(line: &[u8]) -> String {
+        format!(
+            "run_interactive_write takes only a line plan_write routes to `-i`, got {} bytes",
+            line.len()
+        )
+    }
+
+    /// Every shape [`is_one_interactive_read`] refuses, one fixture each. The shapes are one
+    /// byte past the 4095-byte read, an interior `\n`, a NUL, and no trailing `\n`. The
+    /// length is a literal, so the test fails if the bound rises to 4096 bytes or more. In
+    /// this module, the sibling test's 4095-byte fixture catches a lowered bound.
+    fn lines_past_the_bound() -> [(&'static str, Vec<u8>); 4] {
+        let mut too_long = MARKER.to_vec();
+        too_long.resize(4095, b'z');
+        too_long.push(b'\n');
+        let mut interior_newline = MARKER.to_vec();
+        interior_newline.extend_from_slice(b"\nzz\n");
+        let mut nul = MARKER.to_vec();
+        nul.extend_from_slice(b"\0zz\n");
+        let mut no_trailing_newline = MARKER.to_vec();
+        no_trailing_newline.extend_from_slice(b"zz");
+        [
+            ("a 4096-byte line", too_long),
+            ("a line with an interior newline", interior_newline),
+            ("a line with a NUL", nul),
+            ("a line with no trailing newline", no_trailing_newline),
+        ]
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build a current-thread runtime")
+    }
+
+    /// The panic's text. A `debug_assert!` with format arguments raises a `String`. Any
+    /// other payload fails the test here, and the failure names the payload as the fault.
+    fn panic_text(shape: &str, payload: Box<dyn std::any::Any + Send>) -> String {
+        match payload.downcast::<String>() {
+            Ok(text) => *text,
+            Err(_) => panic!("{shape}: the panic payload must be the assert's formatted String"),
+        }
+    }
+
+    /// A line past the bound panics the runner even with an exit injected, so the assert
+    /// stands before the injected-exit return. It panics before the write-channel record,
+    /// so the assert stands before that too. Its message carries no byte of the line.
+    #[test]
+    fn a_line_past_the_one_read_bound_panics_the_interactive_runner() {
+        let rt = runtime();
+        for (shape, line) in lines_past_the_bound() {
+            assert!(
+                !is_one_interactive_read(&line),
+                "{shape}: the fixture must break the bound"
+            );
+            let _ = take_write_channels();
+            let armed = inject_write_fault(InjectedWriteFault::Exit(0));
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                rt.block_on(run_interactive_write(&line))
+            }));
+            drop(armed);
+            let payload = match outcome {
+                Err(payload) => payload,
+                Ok(returned) => panic!(
+                    "{shape}: run_interactive_write must panic in a debug build, returned {:?}",
+                    returned.map(|o| o.status)
+                ),
+            };
+            let text = panic_text(shape, payload);
+            assert_eq!(
+                text,
+                expected_message(&line),
+                "{shape}: the assert's message must format the line's length and no part of it"
+            );
+            assert_eq!(
+                take_write_channels(),
+                Vec::<WriteChannel>::new(),
+                "{shape}: the assert must run before the runner records its channel"
+            );
+        }
+    }
+
+    /// A line that is one read reaches the injected exit unchanged. The assert lets through
+    /// every line [`plan_write`] would route to `-i`, the 4095-byte boundary included.
+    #[test]
+    fn a_line_inside_the_one_read_bound_returns_the_injected_exit() {
+        let rt = runtime();
+        let mut at_the_bound = vec![b'z'; 4094];
+        at_the_bound.push(b'\n');
+        for (shape, line) in [
+            ("a 4095-byte line", at_the_bound),
+            ("a short line", b"zz\n".to_vec()),
+        ] {
+            assert!(
+                is_one_interactive_read(&line),
+                "{shape}: the fixture must be one read"
+            );
+            let _ = take_write_channels();
+            let armed = inject_write_fault(InjectedWriteFault::Exit(7));
+            let output = rt
+                .block_on(run_interactive_write(&line))
+                .unwrap_or_else(|e| panic!("{shape}: the injected exit must return, got {e}"));
+            drop(armed);
+            assert_eq!(output.status.code(), Some(7), "{shape}");
+            assert_eq!(
+                take_write_channels(),
+                [WriteChannel::Interactive],
+                "{shape}: the runner must still record its channel"
+            );
+        }
+    }
+}
