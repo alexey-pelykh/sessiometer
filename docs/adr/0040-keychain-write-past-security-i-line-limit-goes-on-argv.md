@@ -17,6 +17,12 @@ force from that merge. This **amends ADR-0002**: its rule "the secret is fed to 
 decision and its `apple-tool:` reasoning are unchanged. The measurements are recorded in
 `build/version-compat.md` § Issue #1695.
 
+**Amended 2026-12-31 (#747) — § Retirement trigger ties a moved bound to the pipe buffer.**
+A change that moves the `-i` line bound must keep it below the pipe buffer. Otherwise it must
+land the concurrent drain that #747 declined. The decision is unchanged. The pipe-buffer
+measurement this amendment rests on is recorded in the decision on #747, not in
+`build/version-compat.md`.
+
 ## Context
 
 sessiometer writes three kinds of keychain item through `/usr/bin/security`: the canonical
@@ -235,6 +241,14 @@ Two events change the exception, and they reach different parts of it.
   fit one read go back to stdin. A line past the new bound stays on argv. So does a line with an
   interior `\n` or a NUL, whatever the buffer's size, because a longer read does not make such a
   line one well-formed command.
+  **Amended 2026-12-31 (#747), see § Status:** a moved bound must stay below the pipe buffer, or
+  the same change must land the concurrent drain that #747 declined. The reason is that
+  `run_interactive_write` writes the whole line before it drains stderr. The pipe buffer measured
+  is the 64 KiB a fresh pipe takes with no reader on macOS 27 (Darwin 27.2.0). Only a fresh pipe
+  was measured: the smallest buffer the kernel gives a pipe under memory pressure was not. The
+  measurement is recorded in the decision on #747, not in `build/version-compat.md`. If the drain
+  is ever done, only the `tokio::join!` form over the borrowed line is acceptable. A spawned
+  writer task would need its own copy of the secret.
 - **The second event is an option that reads a generic-password value from stdin or from a
   file.** It retires the argv exception wholly. Only that event sends every write back off argv.
 

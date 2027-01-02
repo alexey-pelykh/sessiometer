@@ -59,9 +59,14 @@
 //! | 4096–4097 | stored whole, exit 0 | split; exit 0 from the empty second fragment, masking the first |
 //! | ≥ 4098 | prefix stored, exit 1 | split, exit 1; at 4098 bytes the whole secret went to the default keychain, the pinned path cut by its last byte; a prefix where the cut falls inside the secret |
 //!
-//! Every `-i` line is therefore at most 4095 bytes, far below any pipe buffer. That also
-//! restores the precondition [`run_interactive_write`] rests on (issue #747): its whole
-//! write lands before stderr is drained.
+//! Every `-i` line is therefore at most 4095 bytes. That is far below the 64 KiB (65536
+//! bytes) a fresh pipe takes with no reader, measured on macOS 27 (Darwin 27.2.0). There,
+//! one 4095-byte write onto an empty pipe lands whole. [`run_interactive_write`] writes
+//! the whole line before it drains stderr, so it rests on one precondition: the line
+//! fits the pipe buffer. The 4095-byte bound secures that precondition. The precondition
+//! is accepted; a concurrent drain, which would remove it, was declined (issue #747).
+//! Only a fresh pipe was measured: the smallest buffer the kernel gives a pipe under
+//! memory pressure was not.
 //!
 //! # Why argv, and what never goes there
 //!
@@ -443,9 +448,16 @@ fn interactive_write_command() -> Command {
 
 /// Spawn [`interactive_write_command`], feed `line`, then close stdin so the CLI hits EOF
 /// and exits, and collect the result. `line` holds the secret and stays owned, and
-/// `Zeroizing`, by the caller.
+/// `Zeroizing`, by the caller. `line` must be one `security -i` read
+/// ([`is_one_interactive_read`]), as [`plan_write`] guarantees; a debug build asserts it.
 async fn run_interactive_write(line: &[u8]) -> Result<Output> {
     use tokio::io::AsyncWriteExt;
+    // The message formats the length only, never a byte of `line`, which holds the secret.
+    debug_assert!(
+        is_one_interactive_read(line),
+        "run_interactive_write takes only a line plan_write routes to `-i`, got {} bytes",
+        line.len()
+    );
     #[cfg(test)]
     record_write_channel(WriteChannel::Interactive);
     #[cfg(all(test, target_os = "macos"))]
@@ -454,11 +466,16 @@ async fn run_interactive_write(line: &[u8]) -> Result<Output> {
     }
     let mut child = spawn_write(interactive_write_command()).map_err(interactive_spawn_error)?;
     // The whole write lands before `wait_with_output` drains stderr, so it rests on
-    // `line` fitting the pipe buffer. `plan_write` sends no line longer than
+    // `line` fitting the pipe buffer. That precondition is accepted, and it holds by
+    // construction through `plan_write`. `plan_write` sends no line longer than
     // `INTERACTIVE_LINE_MAX` (4095 bytes) here, whatever the credential's size or the
-    // `$USER`-derived `acct` (issue #711), so that holds by construction. The
-    // concurrent-drain hardening that would remove the precondition altogether is tracked
-    // as issue #747. Dropping the handle at the end of the statement closes the pipe → EOF.
+    // `$USER`-derived `acct` (issue #711). The bound is below the 64 KiB measured on a
+    // fresh pipe. Only a fresh pipe was measured (module doc). The `debug_assert!` above
+    // checks the line itself. A debug build panics when a caller skips `plan_write` and
+    // passes a line past that bound.
+    // A concurrent drain was considered and declined in issue #747, the decision on this
+    // precondition.
+    // Dropping the handle at the end of the statement closes the pipe → EOF.
     child
         .stdin
         .take()
@@ -557,9 +574,10 @@ fn post_spawn_error(op: &'static str, source: std::io::Error) -> Error {
     Error::KeychainWriteIo { op, source }
 }
 
-/// The runner a write started, as tests observe it: [`run_interactive_write`] records
-/// [`Interactive`](Self::Interactive) and [`run_argv_write`] records
-/// [`ArgvHex`](Self::ArgvHex), each on entry, before it spawns. Test-only.
+/// The runner a write started, as tests observe it. [`run_argv_write`] records
+/// [`ArgvHex`](Self::ArgvHex) on entry. [`run_interactive_write`] records
+/// [`Interactive`](Self::Interactive) once its debug-build [`is_one_interactive_read`]
+/// assert passes. Each records before it spawns. Test-only.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriteChannel {
@@ -596,7 +614,7 @@ pub(crate) fn take_last_write_channel() -> Option<WriteChannel> {
 /// Every runner started on this thread since the record was last taken, in order, clearing
 /// the record. Test-only: it lets a test see each runner one caller's write started, such
 /// as the stash write's two halves. macOS-only, like every caller: each one is a real-CLI
-/// test.
+/// test or drives the write-fault seam, which is macOS-only too.
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) fn take_write_channels() -> Vec<WriteChannel> {
     WRITE_CHANNELS.with(std::cell::RefCell::take)
@@ -604,8 +622,10 @@ pub(crate) fn take_write_channels() -> Vec<WriteChannel> {
 
 /// A failure a test arms in place of a `security` process, through
 /// [`inject_write_fault`]. While it is armed, each runner records its channel and then
-/// meets the fault, and neither runner starts a process. Test-only and macOS-only, like the
-/// write-channel record its tests read.
+/// meets the fault, and neither runner starts a process. [`run_interactive_write`] does both
+/// only after its debug-build [`is_one_interactive_read`] assert passes, so a line that
+/// assert refuses panics first. Test-only and macOS-only, like the write-channel record its
+/// tests read.
 #[cfg(all(test, target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InjectedWriteFault {
@@ -963,10 +983,13 @@ mod tests {
         /// after each write. Lengths are literals, never read off [`INTERACTIVE_LINE_MAX`].
         /// It is the one over-limit live write this change added with no planner check
         /// (`test_support::assert_planned_channel`) before it. That is benign at its literal
-        /// 4096 bytes: a planner or bound that sent that line to `-i` would split it with an
-        /// empty second fragment, which still stores the write whole in this keychain and
-        /// exits 0 (issue #1695's measured table, macOS 26), so the channel assert fails and
-        /// nothing reaches the default keychain.
+        /// 4096 bytes. If `plan_write` routed that line to `-i`, a debug build panics at
+        /// `run_interactive_write`'s `debug_assert!` (issue #747). No `security` starts for
+        /// the write. A moved bound passes that assert, and so do a fault in
+        /// `is_one_interactive_read` and a release build. Then `security -i` splits the line
+        /// with an empty second fragment. The split still stores the write whole in this
+        /// keychain and exits 0 (issue #1695's measured table, macOS 26). So the channel
+        /// assert fails, and nothing reaches the default keychain.
         #[tokio::test]
         async fn write_generic_password_runs_the_runner_its_channel_decision_names() {
             let guard = test_support::ThrowawayKeychain::create("channel", "");
